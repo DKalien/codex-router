@@ -2848,7 +2848,10 @@ class TokenWidget(QWidget):
         quit_act.triggered.connect(self._quit_app)
         menu.addAction(quit_act)
 
-        menu.exec(e.globalPos())
+        pos = e.globalPos()
+        # Position the popup before Qt creates its native window so it uses the click screen's DPI.
+        menu.move(pos)
+        menu.exec(pos)
 
     # ── Import ──────────────────────────────────────────────────
     def _import_cookie_quick(self):

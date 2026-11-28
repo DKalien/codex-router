@@ -7,8 +7,9 @@ from unittest.mock import Mock, patch
 _ORIGINAL_QT_QPA_PLATFORM = os.environ.get("QT_QPA_PLATFORM")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtGui import QCloseEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PyQt6.QtCore import QPoint  # noqa: E402
+from PyQt6.QtGui import QCloseEvent, QContextMenuEvent  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 
 from code_sync import SyncResult, SyncStatus, UpdateCheck  # noqa: E402
 from router_control import RouterResult  # noqa: E402
@@ -169,6 +170,20 @@ class TestExitRuntime(unittest.TestCase):
             event.ignore.assert_called_once()
             callback.assert_not_called()
             widget._tray_icon.showMessage.assert_called_once()
+
+    def test_widget_context_menu_is_positioned_before_popup(self):
+        with managed_widget({"position": [100, 100]}) as widget:
+            local_pos = QPoint(80, 40)
+            click_pos = widget.mapToGlobal(local_pos)
+            event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, local_pos, click_pos)
+            popup = Mock()
+
+            def record_popup(menu, popup_pos):
+                popup(menu.pos(), popup_pos)
+
+            with patch.object(QMenu, "exec", record_popup):
+                QApplication.sendEvent(widget, event)
+            popup.assert_called_once_with(click_pos, click_pos)
 
     def test_tray_menu_exposes_router_maintenance(self):
         with managed_widget({"position": [100, 100]}) as widget:

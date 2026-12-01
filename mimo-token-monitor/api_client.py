@@ -2,15 +2,10 @@ import os
 import atexit
 import threading
 import requests
-import hashlib
-import hmac
 import json as _json
 import math as _math
 import pathlib as _pl
-import time
-from datetime import datetime as _datetime
-from urllib.parse import urlsplit
-import gpt_browser
+from datetime import datetime as _datetime, timezone
 from usage_url import UsageUrlError, usage_endpoint
 
 # 确保打包后 requests 也能找到 CA 证书
@@ -21,227 +16,64 @@ if "SSL_CERT_FILE" not in os.environ:
     except Exception:
         pass
 
-BASE = "https://platform.xiaomimimo.com"
-BALANCE_URL = f"{BASE}/api/v1/balance"
-
-# Multiple candidate endpoints for usage/plan data
-# Token Plan endpoints (from frontend JS: /tokenPlan/usage, /tokenPlan/subscription/status)
-USAGE_URLS = [
-    f"{BASE}/api/v1/tokenPlan/usage",
-    f"{BASE}/api/v1/tokenPlan/subscription/status",
-    f"{BASE}/api/v1/tokenPlan/subscription/order",
-    f"{BASE}/api/v1/usage",
-]
+MIMO_REGIONS = ("cn", "sgp", "ams")
 
 
-def _headers(cookie: str) -> dict:
-    return {
-        "Cookie": cookie,
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0",
-        "Referer": "https://platform.xiaomimimo.com/",
-    }
+def parse_mimo_utc(value: str) -> _datetime:
+    """Parse the Token Plan billing period as UTC, regardless of local timezone."""
+    if not isinstance(value, str) or len(value) != 19:
+        raise ValueError("无效的 UTC 账期时间")
+    return _datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
 
 
-_MIMO_SIGN_ERRORS = {
-    "SIGN_KEY_MISSING": "签名密钥不存在或已过期",
-    "SIGN_MISSING": "缺少签名请求头",
-    "SIGN_INVALID": "签名校验失败",
-    "TIMESTAMP_INVALID": "时间戳超出有效窗口",
-}
+def fetch_mimo_quota(api_key: str, region: str) -> dict:
+    """Read the personal Token Plan quota from the selected official region."""
+    if region not in MIMO_REGIONS:
+        return {"ok": False, "data": None, "error": "不支持的 MiMo Token Plan 区域"}
+    if not isinstance(api_key, str) or not api_key.startswith("tp-") or len(api_key) <= 3:
+        return {"ok": False, "data": None, "error": "请配置 Token Plan 专属 MIMO_API_KEY（tp- 开头）"}
 
-
-class _MimoSigningError(RuntimeError):
-    def __init__(self, message: str, *, auth_expired: bool = False):
-        super().__init__(message)
-        self.auth_expired = auth_expired
-
-
-def _mimo_sign_error(response) -> str | None:
-    if response.status_code not in (401, 403):
-        return None
-    if "json" not in str(response.headers.get("Content-Type", "")).lower():
-        return None
-    if not isinstance(response.content, bytes) or len(response.content) > 64 * 1024:
-        return None
-    try:
-        data = response.json()
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    code = data.get("code")
-    if isinstance(code, str) and code in _MIMO_SIGN_ERRORS:
-        return code
-    for code, message in _MIMO_SIGN_ERRORS.items():
-        if data.get("message") == message:
-            return code
-    return None
-
-
-def _mimo_sign_headers(session, url: str, cookie: str) -> dict:
-    """按官网 GET 协议签名，会话密钥只在本次调用中使用。"""
-    try:
-        with session.get(f"{BASE}/api/v1/user/sign-key", headers=_headers(cookie),
-                         timeout=10, allow_redirects=False, stream=True) as response:
-            if response.status_code != 200:
-                raise _MimoSigningError(
-                    f"/api/v1/user/sign-key: HTTP {response.status_code}",
-                    auth_expired=response.status_code == 401,
-                )
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=8192):
-                body.extend(chunk)
-                if len(body) > 64 * 1024:
-                    raise _MimoSigningError("签名密钥响应超过 64 KiB")
-            payload = _json.loads(body)
-            if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0", 200, "200"):
-                raise _MimoSigningError("签名密钥接口未成功")
-            data = payload.get("data", payload)
-            if not isinstance(data, dict):
-                raise _MimoSigningError("签名密钥响应格式无效")
-            key = data.get("signKey")
-            epoch = float(data.get("epoch"))
-            if (not isinstance(key, str) or not key or len(key) > 4096
-                    or isinstance(data.get("epoch"), bool) or not _math.isfinite(epoch)
-                    or epoch < 0 or not epoch.is_integer()):
-                raise _MimoSigningError("签名密钥字段无效")
-            now = time.time()
-            try:
-                server_time = float(response.headers.get("x-server-time"))
-                if server_time > 1e12:
-                    server_time /= 1000
-                if _math.isfinite(server_time) and server_time > 0:
-                    now = server_time
-            except (TypeError, ValueError, OverflowError):
-                pass
-    except _MimoSigningError:
-        raise
-    except Exception as exc:
-        raise _MimoSigningError("获取签名密钥失败：" + _mimo_request_error(exc)) from None
-    parsed = urlsplit(url)
-    query = "&".join(sorted(filter(None, parsed.query.split("&"))))
-    timestamp = str(int(now))
-    message = "\n".join(("GET", parsed.path, query, "", timestamp))
-    signature = hmac.new(key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
-    return {"X-Sign": signature, "X-Timestamp": timestamp, "X-Key-Epoch": str(int(epoch))}
-
-
-def _mimo_get(session, url: str, cookie: str):
-    response = session.get(url, headers=_headers(cookie), timeout=10, allow_redirects=False)
-    if _mimo_sign_error(response) not in ("SIGN_KEY_MISSING", "SIGN_MISSING", "TIMESTAMP_INVALID"):
-        return response
-    response.close()
-    headers = {**_headers(cookie), **_mimo_sign_headers(session, url, cookie)}
-    return session.get(url, headers=headers, timeout=10, allow_redirects=False)
-
-
-def _mimo_http_error(resp) -> str | None:
-    status = resp.status_code
-    if 200 <= status < 300:
-        return None
-    sign_code = _mimo_sign_error(resp)
-    if sign_code:
-        return f"HTTP {status}（{_MIMO_SIGN_ERRORS[sign_code]}，{sign_code}）"
-    if status == 401:
-        return "Cookie 已过期，请重新获取（HTTP 401）"
-    if 300 <= status < 400:
-        return f"HTTP {status} 重定向（未跟随），请检查平台登录状态"
-    content_type = str(resp.headers.get("Content-Type", "")).lower()
-    kind = "HTML" if "html" in content_type else "JSON" if "json" in content_type else "其他/未知"
-    reason = "，服务器拒绝访问，不能据此判断 Cookie 过期" if status == 403 else ""
-    return f"HTTP {status}（响应类型：{kind}{reason}）"
-
-
-def _mimo_request_error(exc: Exception) -> str:
-    if isinstance(exc, requests.exceptions.SSLError):
-        return "TLS 证书或连接失败（直连，未读取代理环境变量）"
-    if isinstance(exc, requests.exceptions.Timeout):
-        return "请求超时（直连）"
-    if isinstance(exc, requests.exceptions.ConnectionError):
-        return "网络连接失败（直连）"
-    # 异常可能包含请求头、响应正文或本机路径，不能回显原文。
-    return f"请求或响应解析失败（{type(exc).__name__}）"
-
-
-def fetch_balance(cookie: str) -> dict:
-    resp = None
-    result = {"ok": False, "balance": None, "error": None,
-              "endpoint": BALANCE_URL, "status_code": None, "auth_expired": False}
+    url = f"https://token-plan-{region}.xiaomimimo.com/v1/platform/token_plan"
     try:
         with requests.Session() as session:
             session.trust_env = False
-            resp = _mimo_get(session, BALANCE_URL, cookie)
-        result.update(status_code=resp.status_code,
-                      auth_expired=resp.status_code == 401 and not _mimo_sign_error(resp))
-        error = _mimo_http_error(resp)
-        if error:
-            result["error"] = f"/api/v1/balance: {error}"
-            return result
-        data = resp.json()
-        balance = None
-        if isinstance(data, dict) and data.get("code") in (None, 0, "0", 200, "200"):
-            value = data.get("data", data)
-            if isinstance(value, dict):
-                balance = next((value[k] for k in ("balance", "amount", "remain")
-                                if value.get(k) is not None), None)
-            elif isinstance(value, (int, float, str)):
-                balance = value
-            if balance is None:
-                balance = data.get("balance")
-        try:
-            valid = not isinstance(balance, bool) and _math.isfinite(float(balance))
-        except (TypeError, ValueError, OverflowError):
-            valid = False
-        if not valid:
-            result["error"] = "/api/v1/balance: HTTP 200 JSON 未返回有效余额，未确认登录有效"
-            return result
-        result.update(ok=True, balance=balance)
-    except _MimoSigningError as exc:
-        result.update(error=str(exc), auth_expired=exc.auth_expired)
-    except Exception as exc:
-        result["error"] = f"/api/v1/balance: {_mimo_request_error(exc)}"
-    finally:
-        if resp is not None:
-            resp.close()
-    return result
+            with session.get(url, headers={"api-key": api_key}, timeout=10,
+                             allow_redirects=False) as response:
+                if response.status_code != 200:
+                    status = response.status_code
+                    reason = {
+                        401: "认证失败，请核对专属 Key 和区域",
+                        403: "访问被拒绝",
+                        429: "请求超限",
+                        503: "服务暂不可用",
+                    }.get(status, "未跟随重定向" if 300 <= status < 400 else "额度查询失败")
+                    return {"ok": False, "data": None, "error": f"HTTP {status} · {reason}"}
+                data = response.json()
+        if not isinstance(data, dict) or data.get("object") != "token_plan":
+            raise ValueError
+        code, period, quota = data["plan_code"], data["period"], data["quota"]
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError
+        if parse_mimo_utc(period["start_at"]) >= parse_mimo_utc(period["end_at"]):
+            raise ValueError
+        credits = {name: quota[name] for name in ("used_credits", "total_credits", "remaining_credits")}
+        if any(type(value) is not int or value < 0 for value in credits.values()):
+            raise ValueError
+        return {"ok": True, "error": None, "data": {
+            "object": "token_plan", "plan_code": code,
+            "period": {"start_at": period["start_at"], "end_at": period["end_at"]},
+            "quota": credits,
+        }}
+    except requests.exceptions.Timeout:
+        reason = "MiMo 额度查询超时"
+    except requests.exceptions.ConnectionError:
+        reason = "MiMo 额度服务连接失败"
+    except (KeyError, TypeError, ValueError):
+        reason = "MiMo 返回的 Token Plan 额度或 UTC 账期无效"
+    except requests.exceptions.RequestException:
+        reason = "MiMo 额度请求失败"
+    return {"ok": False, "data": None, "error": reason}
 
-
-def fetch_usage(cookie: str) -> dict:
-    """按顺序尝试用量端点，诊断仅保留端点、状态和安全错误。"""
-    attempts = []
-    for url in USAGE_URLS:
-        resp = None
-        attempt = {"endpoint": url, "status_code": None, "error": None, "auth_expired": False}
-        attempts.append(attempt)
-        try:
-            with requests.Session() as session:
-                session.trust_env = False
-                resp = _mimo_get(session, url, cookie)
-            attempt["status_code"] = resp.status_code
-            sign_code = _mimo_sign_error(resp)
-            attempt["auth_expired"] = resp.status_code == 401 and not sign_code
-            attempt["error"] = _mimo_http_error(resp)
-            if not attempt["error"]:
-                data = resp.json()
-                if (isinstance(data, dict) and data.get("code") in (None, 0, "0", 200, "200")
-                        and (data.get("code") in (0, "0", 200, "200") or "data" in data)):
-                    return {"ok": True, "data": data, "error": None, "url": url,
-                            "attempts": attempts, "auth_expired": False}
-                attempt["error"] = "JSON 格式不匹配或 API 返回业务错误"
-            if resp.status_code == 401 or sign_code:
-                break
-        except _MimoSigningError as exc:
-            attempt.update(error=str(exc), auth_expired=exc.auth_expired)
-            break
-        except Exception as exc:
-            attempt["error"] = _mimo_request_error(exc)
-        finally:
-            if resp is not None:
-                resp.close()
-    errors = "; ".join(f"{urlsplit(a['endpoint']).path}: {a['error']}" for a in attempts)
-    return {"ok": False, "data": None, "error": f"用量端点失败: {errors}",
-            "attempts": attempts,
-            "auth_expired": any(a["auth_expired"] for a in attempts)}
 
 DEFAULT_THIRD_PARTY_BASE_URL = "https://codex.wlbclub.com"
 
@@ -434,7 +266,7 @@ class GPTQueryError(RuntimeError):
 
 
 def _gpt_get(url: str, headers: dict):
-    """重试瞬时失败，网络仍失败时改用隔离 Chromium 查询。"""
+    """网络、429 或服务端瞬时失败时重试一次。"""
     for attempt in range(2):
         try:
             with _GPT_SESSION_LOCK:
@@ -446,17 +278,14 @@ def _gpt_get(url: str, headers: dict):
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
             if not attempt:
                 continue
-            try:
-                return gpt_browser.fetch_gpt_response(url, headers)
-            except requests.exceptions.RequestException:
-                reason = {
-                    "ProxyError": "代理连接失败",
-                    "SSLError": "TLS 连接失败",
-                    "ConnectTimeout": "连接超时",
-                    "ReadTimeout": "读取响应超时",
-                    "Timeout": "请求超时",
-                }.get(type(exc).__name__, "网络连接失败")
-                raise GPTQueryError(f"{reason}；Chromium 兜底查询也未成功") from None
+            reason = {
+                "ProxyError": "代理连接失败",
+                "SSLError": "TLS 连接失败",
+                "ConnectTimeout": "连接超时",
+                "ReadTimeout": "读取响应超时",
+                "Timeout": "请求超时",
+            }.get(type(exc).__name__, "网络连接失败")
+            raise GPTQueryError(reason) from None
         if attempt == 0 and (response.status_code == 429 or response.status_code >= 500):
             response.close()
             continue
@@ -601,7 +430,7 @@ def fetch_gpt_weekly_usage(session_cookie=""):
     """Fetch GPT 5-hour/weekly usage.
 
     Sources tried in order:
-      1. Local Codex auth.json (offline, no user config needed)
+      1. HTTP using the local Codex auth.json credentials
       2. Configured ChatGPT session cookie (two-step auth exchange)
       3. Local JSONL session files (offline fallback)
 
@@ -621,6 +450,7 @@ def fetch_gpt_weekly_usage(session_cookie=""):
             result = method(**kwargs)
             if result is not None:
                 if result.get("source") == "local_jsonl":
+                    result["stale"] = True
                     result["source_errors"] = list(errors)
                 return {"ok": True, "data": result, "error": None}
         except GPTQueryError as exc:

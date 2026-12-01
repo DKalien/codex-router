@@ -208,8 +208,8 @@ python -m pip install -r mimo-token-monitor\requirements.txt
 更新通过托盘「检查并更新代码…」检查远端、展示变更范围，经确认后在干净工作区快进。
 直接运行 `mimo-token-monitor/main.py` 也跳过源码同步。修改 Router 核心或监控器源码后，按各自
 测试门禁验证：Router 运行 `npm run check` / `npm test`，监控器在子目录运行
-`python -m unittest discover -s tests`。监控器配置仍保存于本机外置目录，密钥只使用 Router
-受保护的供应商存储，不写入 Git。完整说明见 [监控器 README](mimo-token-monitor/README.md)。
+`python -m unittest discover -s tests`。监控器配置保存在本机外置目录。MiMo 从进程环境变量 `MIMO_API_KEY` 读取个人 Token Plan 专属 Key，
+WLB / SuperGPT 使用 Router 的受保护供应商存储。完整说明见 [监控器 README](mimo-token-monitor/README.md)。
 旧独立仓库 [DKalien/-u5t-f0r-funny-v1BecOdin9](https://github.com/DKalien/-u5t-f0r-funny-v1BecOdin9) 保留最终源码和开发历史备份；后续开发仅在本仓库进行。
 
 ## Pi 接入

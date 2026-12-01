@@ -37,7 +37,7 @@ def managed_widget(cfg, **kwargs):
 
 
 class TestStartupRuntime(unittest.TestCase):
-    @patch("main.load_config", return_value={"cookie": "keep", "third_party_api_key": "legacy"})
+    @patch("main.load_config", return_value={"third_party_api_key": "legacy"})
     def test_key_migration_failure_stops_startup_without_losing_settings(self, _load):
         from main import initialize_window
         from provider_keys import ProviderKeyError
@@ -47,7 +47,7 @@ class TestStartupRuntime(unittest.TestCase):
         error.assert_called_once()
         widget.assert_not_called()
 
-    @patch("main.load_config", return_value={"cookie": "x", "third_party_api_key": "stale-key"})
+    @patch("main.load_config", return_value={"third_party_api_key": "stale-key"})
     def test_key_migration_conflict_requires_explicit_choice(self, _load):
         from main import initialize_window
 
@@ -67,7 +67,7 @@ class TestStartupRuntime(unittest.TestCase):
             self.assertEqual(args[1], "third_party_api_key")
             self.assertEqual(kwargs["overwrite"], overwrite_choice)
 
-    @patch("main.load_config", return_value={"cookie": "x", "third_party_api_key": "stale-key"})
+    @patch("main.load_config", return_value={"third_party_api_key": "stale-key"})
     def test_key_override_failure_warns_and_keeps_startup(self, _load):
         from main import initialize_window
         from provider_keys import ProviderKeyError
@@ -84,52 +84,16 @@ class TestStartupRuntime(unittest.TestCase):
         warning.assert_called_once()
         self.assertIs(widget, widget_type.return_value)
 
-    @patch("main.activate_existing_instance")
-    @patch("main.check_single_instance", return_value=None)
-    def test_missing_stderr_gets_persistent_descriptor_before_startup(self, check, _activate):
-        from main import main
-
-        stream = None
-        try:
-            with patch.object(sys, "stderr", None):
-                def check_stderr():
-                    self.assertIsNotNone(sys.stderr)
-                    os.fstat(sys.stderr.fileno())
-                    return None
-
-                check.side_effect = check_stderr
-                self.assertEqual(main(), 0)
-                stream = sys.stderr
-                self.assertFalse(stream.closed)
-                stream.write("Playwright stderr\n")
-                stream.flush()
-                self.assertEqual(main(), 0)
-                self.assertIs(sys.stderr, stream)
-        finally:
-            if stream is not None:
-                stream.close()
-
-    @patch("main.activate_existing_instance")
-    @patch("main.check_single_instance", return_value=None)
-    def test_existing_stderr_is_preserved(self, _check, _activate):
-        from main import main
-
-        stream = sys.stderr
-        with patch("main.open", create=True) as open_stream:
-            self.assertEqual(main(), 0)
-        self.assertIs(sys.stderr, stream)
-        open_stream.assert_not_called()
-
-    @patch("main.load_config", return_value={"cookie": "x"})
+    @patch("main.load_config")
     def test_initialize_window_loads_local_config_before_showing(self, load_config):
         calls = []
-        load_config.side_effect = lambda: calls.append("load") or {"cookie": "x"}
+        load_config.side_effect = lambda: calls.append("load") or {}
         from main import initialize_window
         with patch("main.TokenWidget") as widget_type:
             widget_type.return_value.show = Mock(side_effect=lambda: calls.append("show"))
             widget = initialize_window()
         self.assertIs(widget, widget_type.return_value)
-        widget_type.assert_called_once_with({"cookie": "x"})
+        widget_type.assert_called_once_with({})
         self.assertEqual(calls, ["load", "show"])
 
 
@@ -155,7 +119,6 @@ class TestExitRuntime(unittest.TestCase):
             self.assertFalse(widget.isEnabled())
             self.assertFalse(widget._timer.isActive())
             widget._open_settings()
-            widget._import_cookie_quick()
             widget._do_fetch()
             save_config.assert_not_called()
             widget.deleteLater()
@@ -185,13 +148,24 @@ class TestExitRuntime(unittest.TestCase):
                 QApplication.sendEvent(widget, event)
             popup.assert_called_once_with(click_pos, click_pos)
 
+    def test_window_and_tray_share_a_drawable_application_icon(self):
+        self.addCleanup(QApplication.setWindowIcon, QApplication.windowIcon())
+        source_dir = os.path.dirname(os.path.dirname(__file__))
+        for resource_dir in (source_dir, os.path.join(source_dir, "tests")):
+            with self.subTest(resource_dir=resource_dir), \
+                 patch.object(sys, "_MEIPASS", resource_dir, create=True), \
+                 managed_widget({"position": [100, 100]}) as widget:
+                icon = QApplication.windowIcon()
+                self.assertFalse(icon.pixmap(16, 16).isNull())
+                self.assertEqual(widget.windowIcon().cacheKey(), icon.cacheKey())
+                self.assertEqual(widget._tray_icon.icon().cacheKey(), icon.cacheKey())
+
     def test_tray_menu_exposes_router_maintenance(self):
         with managed_widget({"position": [100, 100]}) as widget:
             menu = widget._tray_icon.contextMenu()
             actions = {action.text(): action for action in menu.actions()}
             self.assertNotIn("更新模型元数据", actions)
             self.assertIn("刷新", actions)
-            self.assertIn("Playwright 续期", actions)
             self.assertIn("路由控制（状态未知）", actions)
             self.assertIn("重启悬浮窗", actions)
             router_menu = actions["路由控制（状态未知）"].menu()
@@ -626,7 +600,7 @@ class TestBaseUrlFirstUse(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_old_config_non_default_host_blocks_key_until_confirmed(self):
-        cfg = {"position": [100, 100], "cookie": "x",
+        cfg = {"position": [100, 100],
                "third_party_base_url": "https://relay.example.test"}
         with managed_widget(cfg) as widget:
             # 拒绝：不创建 worker（不读不发共享 Key），本会话不重复询问
@@ -665,7 +639,7 @@ class TestBaseUrlFirstUse(unittest.TestCase):
             worker.assert_called_once()
 
     def test_default_host_passes_and_supergpt_uses_same_gate(self):
-        cfg = {"position": [100, 100], "cookie": "x"}
+        cfg = {"position": [100, 100]}
         with managed_widget(cfg) as widget:
             with patch("widget.QMessageBox.question") as question, \
                  patch("widget.ThirdPartyFetchWorker") as worker:
@@ -683,7 +657,7 @@ class TestBaseUrlFirstUse(unittest.TestCase):
             self.assertIn("未确认", widget._supergpt_error)
 
     def test_confirmed_host_is_read_from_old_config_without_prompt(self):
-        cfg = {"position": [100, 100], "cookie": "x",
+        cfg = {"position": [100, 100],
                "third_party_base_url": "https://relay.example.test",
                "approved_base_url_hosts": ["relay.example.test"]}
         with managed_widget(cfg) as widget:
@@ -701,7 +675,7 @@ class TestLifecycleDegradation(unittest.TestCase):
 
     def test_close_event_hides_without_requesting_exit(self):
         callback = Mock()
-        cfg = {"cookie": "x", "position": [100, 100], "refresh_interval": 300,
+        cfg = {"position": [100, 100], "refresh_interval": 300,
                "opacity": 0.85, "always_on_top": True}
         with managed_widget(cfg, exit_callback=callback) as widget:
             widget._tray_icon = Mock()
@@ -712,7 +686,7 @@ class TestLifecycleDegradation(unittest.TestCase):
 
     def test_quit_action_requests_exit_once(self):
         callback = Mock()
-        cfg = {"cookie": "x", "position": [100, 100], "refresh_interval": 300,
+        cfg = {"position": [100, 100], "refresh_interval": 300,
                "opacity": 0.85, "always_on_top": True}
         with managed_widget(cfg, exit_callback=callback) as widget:
             widget._quit_app()
@@ -735,23 +709,6 @@ class TestLifecycleDegradation(unittest.TestCase):
             ["D:\\app\\main.py"],
             os.path.dirname(os.path.dirname(__file__)),
         )
-
-    @patch("main.save_config")
-    @patch("main.load_config", return_value={})
-    @patch("main.SettingsDialog")
-    def test_first_configuration_cancel_returns_safely(
-        self, dialog_type, _load, save_config
-    ):
-        from PyQt6.QtWidgets import QDialog
-        from main import initialize_window
-        dialog_type.return_value.exec.return_value = QDialog.DialogCode.Rejected
-        with patch("main.TokenWidget") as widget_type:
-            widget = initialize_window()
-        self.assertIsNone(widget)
-        widget_type.assert_not_called()
-        dialog_type.assert_called_once_with({})
-        dialog_type.return_value.setWindowTitle.assert_called_once_with("MiMo Token - 首次配置")
-        save_config.assert_not_called()
 
     @patch("main.activate_existing_instance")
     @patch("main.check_single_instance", return_value=None)

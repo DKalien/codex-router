@@ -14,22 +14,23 @@ from provider_keys import (
 )
 
 DEFAULT_CONFIG = {
-    "cookie": "",
+    "mimo_region": "cn",
     "refresh_interval": 300,
     "opacity": 0.85,
     "position": [100, 100],
     "snapshot_path": "",  # Path for claude-hud snapshot (empty = disabled)
     "expiry_date": "",  # User-entered plan expiry date
     "expiry_alert_enabled": True,  # Highlight near-expiry dates in red
-    "daily_baseline_date": "",  # Date of daily baseline (YYYY-MM-DD format)
-    "daily_baseline_usage": 0,  # Month-used value at start of day
     "always_on_top": True,
     "third_party_base_url": "https://codex.wlbclub.com",
     "supergpt_base_url": "https://api.supergpt.dev",
     "gpt_session_cookie": "",
     "display_mode": "mimo",
-    "playwright_auto_refresh": True,
-    "playwright_refresh_interval": 21600,
+}
+
+_OBSOLETE_MIMO_FIELDS = {
+    "cookie", "playwright_auto_refresh", "playwright_refresh_interval",
+    "daily_baseline_date", "daily_baseline_usage",
 }
 
 # Default external project data directory (Windows path by design).
@@ -64,11 +65,6 @@ def _project_data_dir() -> str:
 
 def _db_path() -> str:
     return os.path.join(_project_data_dir(), _DB_NAME)
-
-
-def playwright_user_data_dir() -> str:
-    """Return the isolated browser profile used for Playwright renewal."""
-    return os.path.join(_project_data_dir(), "playwright-profile")
 
 
 def claude_profiles_path() -> str:
@@ -126,6 +122,8 @@ def _read_db_config(conn: sqlite3.Connection) -> dict | None:
 
     cfg: dict = {}
     for key, value_json in rows:
+        if key in _OBSOLETE_MIMO_FIELDS:
+            continue
         try:
             value = json.loads(value_json)
         except Exception:
@@ -168,7 +166,7 @@ def _read_legacy_json() -> dict | None:
         if not isinstance(cfg, dict):
             return None
         merged = deepcopy(DEFAULT_CONFIG)
-        merged.update(cfg)
+        merged.update({key: value for key, value in cfg.items() if key not in _OBSOLETE_MIMO_FIELDS})
         return merged
     except Exception:
         return None
@@ -234,7 +232,8 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> bool:
     """Save config to external SQLite, fallback to legacy JSON atomically."""
-    cfg = {key: value for key, value in cfg.items() if key not in KEY_FIELDS}
+    cfg = {key: value for key, value in cfg.items()
+           if key not in KEY_FIELDS and key not in _OBSOLETE_MIMO_FIELDS}
     path = _db_path()
     conn = _open_db(path)
     if conn is not None:

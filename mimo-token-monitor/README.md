@@ -7,16 +7,10 @@ MiMo Token Plan、WLB、GPT 5 小时/周限额用量及 SuperGPT 账户余额监
 
 ## 功能
 
-- 桌面悬浮窗实时显示 Token Plan 用量（已用/总额度/剩余）
-- **今日已用额度显示**：自动计算并显示当天使用量及折合金额
-- 根据套餐总额自动匹配挡位（Lite/Standard/Pro/Max），显示已用额度折合金额
-- MiMo 余额为 0 时自动隐藏；SuperGPT 余额为 0 仍显示 $0.00
-- **一键导入 Cookie**：通过 CDP 自动从浏览器读取，无需手动复制
-- **Playwright 自动续期**：使用独立浏览器配置定时刷新登录状态，减少重复登录
-- 自动读取小米平台 API 获取真实数据
+- 显示个人 Token Plan 的官方套餐标识、已用、总额、剩余积分和 UTC 账期
+- **今日估算**从本地日期首次成功刷新时的已用积分开始计算，换日、换账期、切换 Key 或区域以及累计值回退时重新开始
 - 额度进度条按剩余量填充，剩余量减少时颜色由绿→黄→红
-- 支持手动填写套餐有效期，或在“有效期至”旁点击“续费”填入今天加 30 天的日期，再保存设置
-- 支持按量付费用量查询
+- 订阅到期日可在设置中手动记录，与接口返回的 UTC 账期结束时间分别显示
 - 可拖动、半透明、置顶显示；标题栏图钉按钮可切换置顶状态，默认置顶并自动保存
 - **跨窗口边框吸附**：可与 ETF Tracker 悬浮窗相互吸附，主屏和副屏均支持，并兼容不同 DPI 的显示器
 - **系统托盘**：最小化到托盘，双击恢复，实时 tooltip，并可直接重启悬浮窗
@@ -24,11 +18,11 @@ MiMo Token Plan、WLB、GPT 5 小时/周限额用量及 SuperGPT 账户余额监
 - **Codex Router 维护**：从托盘查看当前状态、分别切换主代理和子代理的官方 / WLB / SuperGPT 路由，并开启、关闭或重启路由器
 - **单实例运行**：防止重复启动；再次运行会自动恢复并置顶已有窗口
 - **WLB 用量显示**：标题栏循环图标可切换 MiMo Token / WLB 模式，支持配置 WLB API（默认 https://codex.wlbclub.com），显示剩余百分比、已用百分比、进度条和状态；接口返回 `reset_at` 时同时显示 7 日窗口重置日期
-- **用量总览页面**：第一行左侧为 Mimo 套餐用量及剩余天数，右侧为 API余额（SuperGPT 账户余额），金额右对齐、每 100 原币种为一层血条，在同一条内叠加颜色并在条内右侧显示层数。下方 WLB 日/周限额与 GPT 主/周窗口分别显示重置时分或距重置的剩余时长、右对齐剩余百分比和左右分段进度条
+- **用量总览页面**：第一行左侧为 Mimo 套餐用量及手填订阅到期日的剩余天数，右侧为 API余额（SuperGPT 账户余额），金额右对齐、每 100 原币种为一层血条，在同一条内叠加颜色并在条内右侧显示层数。下方 WLB 日/周限额与 GPT 主/周窗口分别显示重置时分或距重置的剩余时长、右对齐剩余百分比和左右分段进度条
 - **Claude HUD 集成**：生成快照文件供 claude-hud 读取显示
 - **本地设置数据库**：配置保存在外置 SQLite 文件中，不通过 Git 或网络同步
 
-MiMo、WLB 和 SuperGPT 的余额/用量请求默认直连，不读取 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY` 等系统代理环境变量；GPT 用量查询沿用独立的认证与请求链路。若直连被防火墙、网络策略或当前运行环境禁止，相关查询会失败，需要先放行对应域名或恢复可用的网络路径。
+MiMo 套餐额度、WLB 用量和 SuperGPT 余额请求默认直连，不读取 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY` 等系统代理环境变量；GPT 用量查询沿用独立的认证与请求链路。若直连被防火墙、网络策略或当前运行环境禁止，相关查询会失败，需要先放行对应域名或恢复可用的网络路径。
 
 ## 使用方式
 
@@ -63,88 +57,22 @@ pip install -r requirements.txt
 python main.py
 ```
 
-首次运行需要填入 Cookie。
+### MiMo 个人 Token Plan 设置
 
-### Playwright 自动续期（可选）
+从旧版升级时，请按下列步骤配置个人套餐 Key。悬浮窗已移除小米网页 Cookie 导入、签名和续期，以及用于 MiMo 登录和 GPT 查询的 Playwright/Chromium 组件。MiMo 用量统一按套餐积分展示，旧版的现金余额和按模型用量明细已移除。
 
-设置中的“Playwright 自动续期”默认开启，默认每 6 小时打开一次 MiMo 页面并从独立的
-`playwright-profile` 配置读取最新 Cookie。首次使用需要安装浏览器运行时：
+1. 在小米个人版套餐控制台确认专属 Base URL 和以 `tp-` 开头的 API Key。悬浮窗设置里的区域应与 Base URL 主机一致：中国 `token-plan-cn.xiaomimimo.com`（默认）、新加坡 `token-plan-sgp.xiaomimimo.com` 或欧洲 `token-plan-ams.xiaomimimo.com`。[个人套餐控制台](https://platform.xiaomimimo.com/#/console/plan-manage)
+2. 通过进程环境变量 `MIMO_API_KEY` 提供 Key。以下 PowerShell 示例用遮罩提示读取 Key，在同一终端启动悬浮窗；命令历史中只保留提示命令。未配置 Key 时仍可使用其他监控功能。
+3. 打开 MiMo 详情，点击刷新，对照控制台的套餐标识、总额、已用和剩余积分。官方返回的起止时刻均为 UTC，结束时刻指本账期结束，订阅到期日请在控制台另行核对。
 
-```bash
-python -m pip install -r requirements.txt
-python -m playwright install chromium
+```powershell
+$env:MIMO_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Token Plan Key' -AsSecureString)).Password
+.\codex-router.ps1 monitor
 ```
 
-该配置目录位于 `MIMO_TOKEN_MONITOR_DATA_DIR` 下，不使用也不修改现有 Edge/Chrome 用户目录。
-该目录包含登录状态，请勿复制给他人或提交到 Git。
+“今日估算”取本地当天首次成功采样后的已用积分增量。跨过本地午夜后，悬浮窗先显示 `--`，当天首个成功样本记为 0。延迟到午夜后才显示的前一日样本仍归前一日。首次采样前的用量无法回算。[个人套餐额度接口](https://mimo.mi.com/docs/zh-CN/api/asset/credits-get)
 
-续期会打开 `https://platform.xiaomimimo.com/console/balance` 并等待小米账号 SSO 回跳，读取 `api-platform_serviceToken` 等
-`xiaomimimo.com` Cookie（SSO 往往需要十余秒，不能打开后立刻读取）。自动续期和过期恢复
-默认使用 headless Chromium，不会闪现浏览器窗口；手动「Playwright 续期」会打开有界面浏览器，
-登录等待默认自动 30 秒、手动 180 秒，Cookie 通过 API 校验后提前结束。该窗口使用独立的 Chromium profile，
-不会自动共享内置浏览器的登录状态；请在新打开的 Chromium 窗口中完成登录。
-
-若当前配置的 Cookie 仍有效、只是独立 Playwright 会话尚未写入平台 Cookie，自动续期失败只会在
-悬浮窗底部和托盘提示「Playwright 未登录，当前 Cookie 仍可用」。若 SSO 等待超时，任务和登录窗口已结束，
-会明确提示「续期已结束，MiMo 登录未完成」，不会显示绿色等待状态，也不会弹阻塞对话框；本次不更新 Cookie。真正需要
-人工登录时，可从托盘或悬浮窗菜单手动执行「Playwright 续期」。验证码仍然需要人工输入。
-Playwright 不能延长服务端设置的 Cookie 有效期。
-
-查询失败后的登录自动恢复仅由明确的 Cookie 失效 HTTP 401 触发，最多一次。
-MiMo 查询遇到官网定义的 `SIGN_MISSING`、`SIGN_KEY_MISSING` 或 `TIMESTAMP_INVALID` 时，
-使用当前 Cookie 获取会话签名密钥，按官网 GET 协议添加签名并最多重试一次。签名错误单独显示，
-其中 HTTP 401 也须排除签名错误后才触发登录恢复。签名密钥仅在本次调用内存中使用，密钥响应限读 64 KiB。
-手动和自动续期均等待 Cookie 通过余额 API 校验，不重复验证同一份已被 401 拒绝的 Cookie，
-等待期间保持小米登录页的 SSO 流程。完成上述签名处理后，普通 403 或其他非登录错误会保留具体 API 错误并结束本次续期。
-余额与用量均恢复成功后才重置自动恢复次数；也可手动续期或重新导入 Cookie。
-续期线程仍在运行时，退出/重启会提示先结束任务；可先关闭登录浏览器，再退出悬浮窗。
-
-若 Chromium 关闭或页面崩溃，本次续期立即结束，提示保留首次发现的阶段、headed/headless 模式、
-异常类型或关闭事件，不再持续调用 `cookies()`。专用 profile 被占用时，关闭其他续期任务后重试，
-**不要删除、重置或把它交给他人**。日常 Edge/Chrome 已登录不代表这个独立 profile 或已保存 Cookie 有效。
-
-排查 MiMo HTTP 403 时，悬浮窗 tooltip 会同时保留余额和用量错误，显示 `/api/v1/...` 路径、
-HTTP 状态和 HTML/JSON/未知响应类型。HTML 403 不能单独证明触发风控，JSON 403 也不能单独证明 Cookie 失效。
-MiMo Requests 仍使用 `trust_env=False` 直连、保持 TLS 校验；Chromium 未显式配置代理，
-其网络出口和系统证书环境可能与 Requests 不同。MiMo API 重定向现会明确拒绝，不再把 Cookie 带去登录页。
-
-安全的人工诊断步骤（由用户主动执行；这些操作会访问自己的账户）：
-
-1. 重启悬浮窗加载新代码，查看 tooltip 中失败的是 balance、用量还是两者；仅记录路径、状态、响应类型。
-2. 在日常浏览器 DevTools → Network 中查看平台自己发起的相同 API 的状态和响应类型。
-   页面能打开不等于该 API 成功；不要导出 HAR、复制请求头、Cookie 或响应正文给他人。
-3. 若浏览器 API 成功，可显式「从浏览器导入」后再次查看状态；403 仍在时停止反复续期，
-   向平台支持确认 API 权限/访问策略，并只提供脱敏的路径、状态和时间。
-4. 若登录浏览器自行消失，记录是否手动关窗及新提示的阶段；在 Windows 可靠性监视器中检查对应时间的 Chromium 崩溃事件，
-   检查安全软件是否拦截。先关闭其他续期任务，再手动重试；不要关闭证书验证或自动修改代理来尝试绕过。
-
-
-本次隔离调查和验证范围见 [MiMo 403 / Playwright 调查记录](docs/mimo-403-playwright-20261106.md)。
-
-若提示“持久化会话启动失败”，错误会标明失败阶段（创建专用目录、启动 Playwright 驱动或
-启动 Chromium）；`OSError` 还会显示可用的 `errno` / `winerror` 数字，便于定位原因。
-提示不会包含原始异常消息、目录路径或 Cookie；仅凭 `OSError` 类型不能确定具体根因。
-
-通过 `pythonw` 或无控制台 EXE 启动时，入口会在创建后台线程前为缺失的 `sys.stderr`
-提供持续有效的空设备流，避免 Playwright 驱动继承无效错误输出句柄而出现 `winerror=6`。
-已有的错误输出流保持原样；此修复修改源码后重启悬浮窗即可生效。
-
-**方式一：一键导入（推荐）**
-
-1. 在 Edge 快捷方式「属性 → 目标」末尾添加（注意前面有空格）：
-   ```
-   --remote-debugging-port=9222 --remote-allow-origins=*
-   ```
-2. 关闭所有 Edge 窗口，从该快捷方式重新打开
-3. 浏览器打开 [platform.xiaomimimo.com](https://platform.xiaomimimo.com) 并登录
-4. 在程序设置中点击「从浏览器导入」按钮，自动读取并验证
-
-**方式二：手动复制**
-
-1. 浏览器打开 [platform.xiaomimimo.com](https://platform.xiaomimimo.com) 并登录
-2. 按 F12 → Network → 刷新页面 → 点任意请求
-3. 复制 Request Headers 中的 Cookie 值
-4. 粘贴到设置中
+同一天内用相同 Key 和区域重启，首次刷新成功后会接着原账期的基线计算。改用另一个符合格式的 Key 或切换到另一个受支持区域时，即便新查询失败也会清除原基线。新账期或累计积分回退时，从当前样本重新计数。升级后的首次估算从官方接口的成功样本开始。
 
 ### WLB 设置（可选）
 
@@ -192,7 +120,7 @@ API Key 与 WLB 一样使用共享存储；填写新值并保存会更新 Router
 
 本地兜底会扫描最近修改的 10 个会话文件，按额度事件自身的时间选择最新快照；缺少有效带时区时间的记录不采用。历史快照只有比当前显示的数据更新时才替换，且始终标明实时查询失败、数据已过期，并保留失败来源。悬停可查看 GPT 数据的实际时间，实时查询恢复后自动清除警告。底部“检查于”表示最近检查时间，不能用来判断各项数据是否更新成功。
 
-GPT 实时请求沿用系统或环境代理，使用独立的 Requests 会话复用连接，减少每次刷新重新建立代理/TLS 连接的开销；跨工作线程串行访问，每次请求前后清空会话 Cookie，认证信息仅通过本次请求头传递。Python 请求最多尝试两次，最后一次遇到连接或超时错误时，会使用已有的 Playwright/Chromium 在隔离的无头浏览器中查询同一接口；正常查询不启动浏览器，HTTP 认证、限流及服务端错误仍按原规则处理。浏览器兜底仅向指定接口发送一次请求，不跟随重定向，不使用现有浏览器或 MiMo 登录资料；查询完成后关闭浏览器。需已安装 Playwright 和 Chromium（`python -m playwright install chromium`）；不可用时可使用符合条件的本地历史数据，并显示过期提示。两种传输都失败时，tooltip 会显示安全分类后的网络原因，便于排查代理、TLS 或超时问题。源码更新后需重启悬浮窗才能生效。
+GPT 实时查询通过 Requests 复用连接，沿用系统或环境代理。每次请求前后清空会话 Cookie，仅在本次请求头中携带认证信息，并拒绝重定向。连接、超时、限流或服务端暂时失败时按原策略重试一次。
 
 ### 构建轻量启动器 EXE
 
@@ -216,12 +144,12 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
 - **置顶按钮**：点击标题栏图钉图标切换置顶/取消置顶；图标高亮表示当前处于置顶状态，取消置顶时显示斜杠
 - **标题栏循环图标**：点击标题旁的图标，在 MiMo Token / WLB / 总览之间循环切换；总览会同时展示 Mimo 套餐用量、SuperGPT API余额、WLB 日/周限额和 GPT 双窗口进度
 - **双击悬浮窗**：立即刷新数据
-- **右键悬浮窗**：刷新 / 从浏览器导入 / 设置 / 查看原始数据 / 退出
+- **右键悬浮窗**：刷新 / 设置 / 查看原始数据 / 退出
 - **悬停悬浮窗**：显示详细 tooltip
 - **最小化按钮**：右上角 `─` 按钮，点击最小化到系统托盘
 - **系统托盘**：
   - 双击托盘图标：恢复显示悬浮窗
-  - 右键托盘图标：显示主窗口 / 刷新 / 从浏览器导入 / Playwright 续期 /
+  - 右键托盘图标：显示主窗口 / 刷新 /
     切换 Claude 配置 / 路由控制 / 重启悬浮窗 / 退出
   - **切换 Claude 配置**：首次运行会把当前 `settings.json` 中的配置保存为
     `API-Claude`。进入二级菜单中的“编辑配置…”即可通过窗口新增、编辑或删除配置，保存后模板会立即刷新。
@@ -268,7 +196,6 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
 
 菜单再次出现底部空白时，记录发生时间并查看对应进程的 probe 文件，确认当前版本的菜单钩子是否运行，
 再对照异常日志和图片。只有 probe 文件时，表示记录到了菜单事件，尚无异常记录。
-`pythonw.exe` 的 stderr 缺失时会接到 `os.devnull`，排查时使用上述专用文件。
 
 ### Codex Router 维护
 
@@ -324,8 +251,7 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
 ## 技术栈
 
 - Python + PyQt6
-- 直接调用小米平台 REST API（`/api/v1/tokenPlan/usage`）
-- Cookie 认证，支持 CDP（Chrome DevTools Protocol）自动导入
+- 通过 HTTPS 查询个人 Token Plan 额度（`GET /v1/platform/token_plan`），使用专属 API Key 认证
 - 配置默认存储于本地外置 SQLite，不通过 Git 同步
 
 ## Claude HUD 集成
@@ -357,9 +283,14 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
 
 ### 工作原理
 
-- 本程序每次刷新数据时，自动写入快照 JSON 文件
+- 配置快照路径后，MiMo 详情、总览和 WLB 单页均会刷新 MiMo 额度。已有 HUD 可继续读取原路径和 JSON 字段，`balance` 和 `balance_currency` 为 `null`，`expires_at` 为手填订阅到期日，留空时为 `null`。
+- 本地午夜只将 `daily_used` 更新为 `null`，保留上次 MiMo 检查的 UTC 时间 `updated_at`。新一天首次成功采样后，`daily_used` 为 `"0"`。MiMo 查询失败会记录在 `error` 中，其他服务查询失败时仍显示有效的 MiMo 额度。
 - claude-hud 每 ~300ms 读取快照并显示
 - 本程序关闭后，快照不再更新，claude-hud 在快照过期后停止显示 MIMO
+
+### 离线验证
+
+在 `mimo-token-monitor` 目录运行 `python -m unittest discover -s tests`。额度测试使用固定的官方成功样本和模拟 HTTP 错误，覆盖本地换日、重启换源、HUD 快照和 GPT 实时查询失败后的历史数据。真实订阅的额度需按上文与小米控制台核对，Windows 资源管理器通知区域中托盘图标的实际显示也需在桌面确认。
 
 ## 数据存储
 
@@ -367,18 +298,19 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
 - 可通过环境变量 `MIMO_TOKEN_MONITOR_DATA_DIR` 覆盖本地数据目录。
 - 首次运行时，如果外置库无配置且旧文件 `~/.mimo-widget/config.json` 存在，会自动读取并迁移；旧文件保留，但不再作为主配置来源。
 - 数据库仅在本机读写，不执行 Git 拉取、提交或推送；轻量启动器的源码更新功能不受影响。
-- **敏感数据提示**：数据库中包含 MiMo / ChatGPT Cookie，`claude_profiles.json` 包含 Claude Auth Token；WLB / SuperGPT Key 使用 Router 的受保护文件，不再写入 SQLite / JSON。上述本机状态均不得加入 Git 或公开仓库。
+- **敏感数据提示**：数据库可能包含手动配置的 ChatGPT Session Cookie，`claude_profiles.json` 包含 Claude Auth Token；WLB / SuperGPT Key 使用 Router 的受保护文件，不再写入 SQLite / JSON。上述本机状态均不得加入 Git 或公开仓库。
 
 可用环境变量：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
+| `MIMO_API_KEY` | 无 | 个人 Token Plan 专属 Key，仅用于 MiMo 额度查询 |
 | `MIMO_TOKEN_MONITOR_DATA_DIR` | `D:\python\data\mimo-token-monitor` | 本地数据目录 |
 
 ## 隐私
 
 - 配置与快照文件仅在本地存储。未配置 WLB API Key 时不会请求 WLB 服务
-- MiMo / ChatGPT Cookie 明文存储在外置 SQLite 数据库（默认 `D:\python\data\mimo-token-monitor\settings.db`）；外置库不可用时可回退到旧 JSON（`~/.mimo-widget/config.json`）。WLB / SuperGPT 密钥由共享存储单独管理，旧字段迁移成功后清除
-- MiMo 请求发往 `platform.xiaomimimo.com`；启用 WLB 后，会按配置向第三方 Base URL 发送带 Bearer API Key 的用量请求
+- 配置的 ChatGPT Session Cookie 明文存储在外置 SQLite 数据库（默认 `D:\python\data\mimo-token-monitor\settings.db`）；外置库不可用时可回退到旧 JSON（`~/.mimo-widget/config.json`）。WLB / SuperGPT 密钥由共享存储单独管理，旧字段迁移成功后清除
+- MiMo Key 只从进程环境读取，请求发往所选区域的官方套餐主机；启用 WLB 后，会按配置向第三方 Base URL 发送带 Bearer API Key 的用量请求
 - WLB / SuperGPT 密钥每次刷新从对应环境变量或 Router 受保护文件读取，不复制进 SQLite、快照或日志；向各自配置的查询地址发送 Bearer API Key。SuperGPT 默认请求 `https://api.supergpt.dev/v1/usage`，不跟随重定向，未配置密钥时不请求
-- GPT 5 小时/周限额查询会优先使用本机 Codex 登录访问 `chatgpt.com`；也可能读取已配置的 ChatGPT Session Cookie 或本地 Codex 会话记录作为备用来源。浏览器兜底使用隔离的临时会话，不读取现有浏览器或 MiMo 登录资料
+- GPT 5 小时/周限额查询会优先使用本机 Codex 登录访问 `chatgpt.com`；也可能读取已配置的 ChatGPT Session Cookie 或本地 Codex 会话记录作为备用来源。

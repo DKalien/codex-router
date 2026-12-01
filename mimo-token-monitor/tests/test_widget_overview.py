@@ -1,4 +1,5 @@
 # encoding: utf-8
+import json
 import os
 import pathlib
 import sys
@@ -49,7 +50,7 @@ if sys.platform == "win32":
             QFontDatabase.addApplicationFont(str(font_path))
 
 from widget import (  # noqa: E402
-    SettingsDialog, TokenWidget, ThirdPartyFetchWorker, ProviderKeysWorker, PlaywrightCookieWorker,
+    SettingsDialog, TokenWidget, FetchWorker, ThirdPartyFetchWorker, ProviderKeysWorker,
     MIMO_MODE, THIRD_PARTY_MODE, OVERVIEW_MODE,
     BASE_HEIGHT, OVERVIEW_HEIGHT, DUAL_BAR_GAP,
     BG_COLOR, BAR_BG, BALANCE_LAYER_COLORS, TEXT_COLOR, ACCENT_GREEN, ACCENT_YELLOW, ACCENT_RED, DIM, SuperGPTBalanceWorker, _format_overview_expiry,
@@ -58,7 +59,17 @@ from widget import (  # noqa: E402
 from router_control import RouterResult  # noqa: E402
 
 
-def _make_widget(**overrides):
+def _quota(used=1_500_000, total=10_000_000, *, period_start="2026-09-21 23:59:59",
+           period_end="2027-09-21 23:59:59"):
+    return {
+        "object": "token_plan", "plan_code": "pro",
+        "period": {"start_at": period_start, "end_at": period_end},
+        "quota": {"used_credits": used, "total_credits": total,
+                  "remaining_credits": max(0, total - used)},
+    }
+
+
+def _make_widget(*, mimo_configured=False, mimo_key=None, **overrides):
     """Create a TokenWidget with safe defaults (no real network/config)."""
     cfg = {
         "display_mode": MIMO_MODE,
@@ -66,13 +77,21 @@ def _make_widget(**overrides):
         "always_on_top": False,
         "opacity": 1.0,
         "refresh_interval": 99999,
-        "cookie": "",
         "third_party_api_key": "",
         "third_party_base_url": "http://example.com",
         "gpt_session_cookie": "",
     }
     cfg.update(overrides)
-    w = TokenWidget(cfg)
+    if mimo_key is None:
+        mimo_key = "tp-test-only" if mimo_configured else ""
+    with (
+        patch.dict(os.environ, {"MIMO_API_KEY": mimo_key}),
+        patch.object(TokenWidget, "_reload_claude_profile_menu"),
+        patch.object(TokenWidget, "_refresh_router_state"),
+        patch("widget.QTimer.singleShot"),
+    ):
+        w = TokenWidget(cfg)
+    w._router_poll_timer.stop()
     w._tp_key_configured = bool(cfg.get("third_party_api_key"))
     w._timer.stop()
     w._do_fetch_mimo = lambda: None
@@ -140,12 +159,12 @@ class TestRemainingProgressBars(unittest.TestCase):
             self.assertEqual(records[1], ((x, y, int(width * fraction), height), color))
 
     def test_overview_all_quota_bars_use_remaining_width_and_color(self):
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake",
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True,
                          third_party_api_key="k", gpt_session_cookie="fake")
         try:
             for used, remaining, color in self.cases:
                 with self.subTest(used=used):
-                    w._plan_total, w._plan_used = 100, used
+                    w._quota = _quota(used, 100)
                     window = {"used_percent": used}
                     w._tp_data = {**window, "daily": window}
                     w._gpt_data = {**window, "primary": window, "secondary": window}
@@ -173,7 +192,7 @@ class TestRemainingProgressBars(unittest.TestCase):
             w.close()
 
     def test_missing_or_unknown_overview_windows_stay_empty(self):
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake",
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True,
                          third_party_api_key="k", gpt_session_cookie="fake")
         try:
             for window in (None, {}, {"used_percent": None},
@@ -181,7 +200,7 @@ class TestRemainingProgressBars(unittest.TestCase):
                            {"used_percent": "unknown"},
                            {"used_percent": 0, "has_rate_limit": False}):
                 with self.subTest(window=window):
-                    w._plan_total = 0
+                    w._quota = None
                     w._tp_data = {"daily": window, "has_rate_limit": False, "used_percent": 0}
                     w._gpt_data = {"primary": window, "secondary": window}
                     painter = _OverviewPainter()
@@ -252,7 +271,7 @@ class TestOverviewFetchDispatch(unittest.TestCase):
     """Overview refresh dispatches both real sources without network calls in the UI thread."""
 
     def test_overview_starts_both_sources(self):
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake", third_party_api_key="k")
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True, third_party_api_key="k")
         calls = []
         w._do_fetch_mimo = lambda: calls.append("mimo")
         w._do_fetch_third_party = lambda: calls.append("third_party")
@@ -286,201 +305,233 @@ class TestOverviewFetchDispatch(unittest.TestCase):
         )
         w.close()
 
+    def test_title_refresh_button_runs_the_normal_refresh(self):
+        w = _make_widget()
+        self.addCleanup(w.close)
+        w._refresh_btn_rect = QRect(180, 8, 20, 20)
+        event = Mock()
+        event.button.return_value = Qt.MouseButton.LeftButton
+        event.pos.return_value = w._refresh_btn_rect.center()
+        with patch.object(w, "_do_fetch") as refresh:
+            w.mousePressEvent(event)
+        refresh.assert_called_once_with()
+        event.accept.assert_called_once()
+
     def test_configured_refresh_interval_is_applied_to_timer(self):
         w = _make_widget(refresh_interval=3600)
         self.assertEqual(w._timer.interval(), 3_600_000)
         w.close()
 
 
-class TestPlaywrightRecovery(unittest.TestCase):
-    def test_expired_api_cookie_requires_a_changed_playwright_cookie(self):
-        w = _make_widget(cookie="stale", playwright_auto_refresh=True)
-        w._refresh_playwright_cookie = Mock()
+class TestMiMoDailyEstimate(unittest.TestCase):
+    def test_cold_start_discards_saved_baseline_only_for_a_confirmed_different_source(self):
+        from config import load_config, save_config
 
-        w._on_fetch_done(
-            {"ok": False, "balance": None, "error": "Cookie 已过期，请重新获取", "auth_expired": True},
-            {"ok": False, "data": None, "error": "Cookie 已过期，请重新获取", "auth_expired": True},
-        )
+        def open_widget(key, region):
+            cfg = load_config()
+            cfg["mimo_region"] = region
+            w = _make_widget(mimo_key=key, **cfg)
+            self.addCleanup(w.close)
+            return w
 
-        w._refresh_playwright_cookie.assert_called_once_with(
-            interactive=False,
-            require_cookie_change=True,
-        )
-        self.assertIn("Playwright 续期", w._mimo_error)
-        w.close()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"MIMO_TOKEN_MONITOR_DATA_DIR": directory, "MIMO_LEGACY_CONFIG_DIR": directory}),
+            patch("widget.datetime", wraps=datetime) as clock,
+        ):
+            clock.now.return_value = datetime(2026, 10, 1, 12, 0)
+            a = open_widget("tp-test-A", "cn")
+            a._on_fetch_done(a._mimo_source, {"ok": True, "data": _quota(100)})
+            a._on_fetch_done(a._mimo_source, {"ok": True, "data": _quota(150)})
+            saved = load_config()
+            for key, region in (("tp-test-A", "cn"), ("", "cn"), ("tp-", "cn"),
+                                ("wrong-prefix", "cn"), ("tp-test-A", "unknown-region")):
+                with self.subTest(region=region):
+                    self.assertTrue(save_config(saved))
+                    w = open_widget(key, region)
+                    self.assertEqual(w.cfg["mimo_quota_baseline"], saved["mimo_quota_baseline"])
+                    self.assertEqual(load_config()["mimo_quota_baseline"], saved["mimo_quota_baseline"])
+                    w.cfg["mimo_region"] = "cn"
+                    with patch.dict(os.environ, {"MIMO_API_KEY": "tp-test-A"}), patch.object(FetchWorker, "start"):
+                        TokenWidget._do_fetch_mimo(w)
+                    w._on_fetch_done(w._mimo_source, {"ok": True, "data": _quota(180)})
+                    self.assertEqual(w._daily_used, 80)
+            for key, region in (("tp-test-B", "cn"), ("tp-test-A", "ams")):
+                with self.subTest(region=region):
+                    self.assertTrue(save_config(saved))
+                    b = open_widget(key, region)
+                    self.assertNotIn("mimo_quota_baseline", b.cfg)
+                    self.assertNotIn("mimo_quota_baseline", load_config())
+                    b._on_fetch_done(b._mimo_source, {"ok": False, "error": "offline"})
+                    returned = open_widget("tp-test-A", "cn")
+                    returned._on_fetch_done(returned._mimo_source, {"ok": True, "data": _quota(180)})
+                    self.assertEqual(returned._daily_used, 0)
 
-    def test_403_does_not_trigger_renewal_and_both_endpoint_errors_are_visible(self):
-        w = _make_widget(cookie="fake", playwright_auto_refresh=True)
-        w._refresh_playwright_cookie = Mock()
-        w._on_fetch_done(
-            {"ok": False, "error": "balance HTTP 403 Cookie 过期未知", "auth_expired": False},
-            {"ok": False, "error": "tokenPlan/usage HTTP 403", "auth_expired": False},
-        )
-        w._refresh_playwright_cookie.assert_not_called()
-        self.assertIn("balance HTTP 403", w._mimo_error)
-        self.assertIn("tokenPlan/usage HTTP 403", w.toolTip())
-        w.close()
+    def test_estimate_tracks_monotonic_samples_and_resets_when_context_changes(self):
+        day = "2026-10-01"
+        w = _make_widget(daily_baseline_date=day, daily_baseline_usage=15)
+        self.addCleanup(w.close)
 
-    def test_manual_validator_waits_only_for_confirmed_401(self):
-        for result, expected in (({"ok": True}, True),
-                                 ({"ok": False, "auth_expired": True}, False)):
-            with patch("widget.api_client.fetch_balance", return_value=result):
-                self.assertIs(PlaywrightCookieWorker._cookie_is_usable("fake"), expected)
-        for reason in ("balance HTTP 403", "TLS 连接失败"):
-            with patch("widget.api_client.fetch_balance", return_value={"ok": False, "error": reason}):
-                with self.assertRaisesRegex(Exception, reason):
-                    PlaywrightCookieWorker._cookie_is_usable("fake")
+        def estimate(used, source="account-a", local_day=day, period_start="2026-09-21 23:59:59"):
+            return w._update_daily_baseline(source, _quota(used, period_start=period_start), local_day)
 
-    def test_quit_keeps_running_playwright_worker_alive(self):
-        w = _make_widget(cookie="fake")
-        worker = Mock()
-        worker.isRunning.return_value = True
-        w._playwright_worker = worker
-        with patch.object(w._tray_icon, "showMessage") as message:
-            w._quit_app()
-        self.assertFalse(w._exit_requested)
-        self.assertIs(w._playwright_worker, worker)
-        message.assert_called_once()
-        w._playwright_worker = None
-        w.close()
+        self.assertEqual(estimate(100), 0)
+        self.assertEqual(estimate(160), 60)
+        # A drop can stay above the first sample and still invalidate the estimate.
+        self.assertEqual(estimate(140), 0)
+        self.assertEqual(estimate(145), 5)
+        self.assertEqual(estimate(180, local_day="2026-10-02"), 0)
+        self.assertEqual(estimate(220, local_day="2026-10-02"), 40)
+        self.assertEqual(estimate(250, "account-b", "2026-10-02"), 0)
+        self.assertEqual(estimate(260, "account-b", "2026-10-02"), 10)
+        self.assertEqual(estimate(275, "account-b", "2026-10-02", "2026-10-02 01:00:00"), 0)
 
-    def test_worker_validates_both_headless_and_headed_cookies(self):
-        for interactive in (False, True):
-            worker = PlaywrightCookieWorker(interactive=interactive, previous_cookie="fake-old")
-            with patch("widget.playwright_session.refresh_cookie", return_value=(None, "test error")) as refresh:
+    def test_reopened_widget_uses_saved_daily_sample(self):
+        from config import load_config
+
+        w = _make_widget()
+        self.addCleanup(w.close)
+        w._update_daily_baseline("account-a", _quota(150), "2026-10-01")
+        w._update_daily_baseline("account-a", _quota(260), "2026-10-01")
+        reopened = _make_widget(**load_config())
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened._update_daily_baseline("account-a", _quota(300), "2026-10-01"), 150)
+        self.assertEqual(reopened._update_daily_baseline("account-a", _quota(250), "2026-10-01"), 0)
+
+    def test_failed_checks_across_local_midnight_leave_first_success_as_baseline(self):
+        w = _make_widget(mimo_configured=True)
+        self.addCleanup(w.close)
+        with patch("widget.datetime", wraps=datetime) as clock:
+            source = w._mimo_source
+            for hour, used, expected in (
+                (23, None, None), (23, 100, 0), (23, None, 0), (23, 115, 15),
+                (0, None, None), (0, 180, 0), (0, 190, 10),
+            ):
+                with self.subTest(hour=hour, used=used):
+                    clock.now.return_value = datetime(2026, 10, 1 if hour == 23 else 2, hour)
+                    result = ({"ok": False, "error": "HTTP 503"} if used is None else
+                              {"ok": True, "data": _quota(used)})
+                    w._on_fetch_done(source, result)
+                    self.assertEqual(w._daily_used, expected)
+
+    def test_midnight_queued_delivery_uses_sample_day(self):
+        w = _make_widget(mimo_configured=True)
+        self.addCleanup(w.close)
+        worker = FetchWorker("tp-test-only", "cn", w._mimo_source)
+        queued = []
+        worker.result_ready.connect(lambda source, result: queued.append((source, result)))
+        result = {"ok": True, "data": _quota(110)}
+        with patch("widget.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 11, 29, 23, 59, 59)
+            with patch("widget.api_client.fetch_mimo_quota", return_value=result):
                 worker.run()
-            options = refresh.call_args.kwargs
-            self.assertIs(options["interactive"], interactive)
-            self.assertEqual(options["timeout_seconds"], 180 if interactive else 30)
-            self.assertEqual(options["previous_cookie"], "fake-old")
-            self.assertIs(options["cookie_validator"], PlaywrightCookieWorker._cookie_is_usable)
+            source, delayed = queued.pop()
+            self.assertEqual(delayed["sample_date"], "2026-11-29")
+            clock.now.return_value = datetime(2026, 11, 30, 0, 0, 1)
+            w._on_fetch_done(source, delayed)
+            self.assertIsNone(w._daily_used)
+            w._on_fetch_done(source, {"ok": True, "data": _quota(130), "sample_date": "2026-11-30"})
+            self.assertEqual(w._daily_used, 0)
 
-    def test_recovery_is_not_rearmed_until_both_api_calls_succeed(self):
-        w = _make_widget(cookie="fake", playwright_auto_refresh=True)
-        w._refresh_playwright_cookie = Mock()
-        expired = {"ok": False, "error": "HTTP 401", "auth_expired": True}
-        success = {"ok": True, "balance": 0, "data": None}
-        w._on_fetch_done(success, expired)
-        w._do_fetch = Mock()
-        with patch("widget.save_config"):
-            w._on_playwright_cookie_done("fake-new", None, False)
-        w._on_fetch_done(success, expired)
-        self.assertEqual(w._refresh_playwright_cookie.call_count, 1)
-        w._on_fetch_done(success, success)
-        w._on_fetch_done(expired, expired)
-        self.assertEqual(w._refresh_playwright_cookie.call_count, 2)
-        w.close()
+    def test_switching_region_discards_inflight_results_and_stale_quota(self):
+        w = _make_widget(mimo_configured=True)
+        self.addCleanup(w.close)
+        old_source = w._mimo_source
+        w._on_fetch_done(old_source, {"ok": True, "data": _quota(110)})
+        # The first worker completes after the user switches their region in settings.
+        w._worker = Mock(source=old_source)
+        w.cfg["mimo_region"] = "ams"
+        with patch.dict(os.environ, {"MIMO_API_KEY": "tp-test-only"}):
+            TokenWidget._do_fetch_mimo(w)
+        self.assertNotEqual(w._mimo_source, old_source)
+        w._on_fetch_done(old_source, {"ok": True, "data": _quota(400)})
+        self.assertIsNone(w._quota)
+        self.assertIsNone(w._daily_used)
+        w._on_fetch_done(w._mimo_source, {"ok": True, "data": _quota(150)})
+        self.assertEqual(w._daily_used, 0)
+        w._worker = None
 
-    def test_playwright_success_is_silent_and_failure_warns(self):
-        w = _make_widget(cookie="stale")
-        w._do_fetch = Mock()
-        w._playwright_worker = Mock()
 
-        with patch("widget.QMessageBox") as message_box:
-            message_box.Icon.Warning = object()
-            message_box.StandardButton.Ok = object()
-            box = Mock()
-            message_box.return_value = box
-            w._on_playwright_cookie_done("fresh", None, False)
-            message_box.assert_not_called()
-            self.assertEqual(w.cfg["cookie"], "fresh")
-            self.assertIn("续期成功", w._router_status)
-            # Saved cookie is now "fresh"; make the validity probe fail so we
-            # exercise the hard-failure path (expired / unusable cookie).
-            with patch.object(w, "_current_cookie_still_works", return_value=False):
-                w._on_playwright_cookie_done(None, "refresh failed", False)
+class TestMiMoSnapshot(unittest.TestCase):
+    def test_idle_local_midnight_updates_tooltips_and_hud_without_fetching(self):
+        from PyQt6.QtTest import QTest
 
-        message_box.assert_called_once()
-        box.exec.assert_called_once()
-        self.assertIn("refresh failed", w._router_status)
-        self.assertIs(w._router_status_ok, False)
-        w.close()
+        with tempfile.TemporaryDirectory() as directory, patch("widget.datetime", wraps=datetime) as clock:
+            local_now = datetime(2030, 11, 30, 23, 59, 59, 950000, tzinfo=timezone(timedelta(hours=8)))
+            clock.now.side_effect = lambda tz=None: local_now.astimezone(tz) if tz else local_now.replace(tzinfo=None)
+            path = pathlib.Path(directory) / "hud.json"
+            w = _make_widget(mimo_configured=True, snapshot_path=str(path))
+            self.addCleanup(w.close)
+            for used in (9000, 9040):
+                quota = _quota(used, period_start="2030-11-01 00:00:00", period_end="2030-12-01 00:00:00")
+                w._on_fetch_done(w._mimo_source, {"ok": True, "data": quota})
+            before = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(before["daily_used"], "40")
+            self.assertIn("今日估算: 40", w.toolTip())
 
-    def test_auto_renew_failure_is_soft_when_cookie_still_works(self):
-        w = _make_widget(cookie="still-valid")
-        w._do_fetch = Mock()
-        w._playwright_worker = Mock()
+            with patch.object(w, "_do_fetch_mimo") as fetch:
+                local_now += timedelta(milliseconds=50)
+                QTest.qWait(200)
+                fetch.assert_not_called()
+            after = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(after, {**before, "daily_used": None})
+            self.assertIn("今日估算: --", w.toolTip())
+            self.assertIn("今日估算: --", w._tray_icon.toolTip())
 
-        with patch.object(w, "_current_cookie_still_works", return_value=True), patch(
-            "widget.QMessageBox"
-        ) as message_box, patch.object(w._tray_icon, "showMessage") as show_message:
-            message_box.Icon.Warning = object()
-            message_box.StandardButton.Ok = object()
-            w._on_playwright_cookie_done(None, "续期校验失败", False)
+    def test_wlb_refresh_uses_configured_snapshot_path(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"MIMO_API_KEY": "tp-test-only"}),
+            patch("widget.FetchWorker") as worker,
+        ):
+            w = _make_widget(mimo_configured=True, display_mode=THIRD_PARTY_MODE)
+            self.addCleanup(w.close)
+            del w._do_fetch_mimo
+            w._do_fetch()
+            worker.assert_not_called()
 
-        message_box.assert_not_called()
-        show_message.assert_called_once()
-        self.assertIn("仍可用", w._router_status)
-        self.assertIs(w._router_status_ok, True)
-        w.close()
+            path = pathlib.Path(directory, "mimo-snapshot.json")
+            w.cfg["snapshot_path"] = str(path)
+            path.write_text('{"plan_name":"legacy"}', encoding="utf-8")
+            w._do_fetch()
+            worker.return_value.start.assert_called_once()
+            w._on_fetch_done(w._mimo_source, {"ok": True, "data": _quota()})
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["plan_name"], "pro")
 
-    def test_manual_renew_failure_is_also_soft_when_cookie_still_works(self):
-        w = _make_widget(cookie="still-valid")
-        w._playwright_worker = Mock()
+            old_source = w._mimo_source
+            w.cfg.update(mimo_region="ams", snapshot_path="")
+            w._do_fetch()
+            self.assertNotEqual(w._mimo_source, old_source)
+            self.assertIsNone(w._quota)
+            w._on_fetch_done(old_source, {"ok": True, "data": _quota()})
+            self.assertIsNone(w._quota)
+            worker.return_value.start.assert_called_once()
+            w._worker = None
 
-        with patch.object(w, "_current_cookie_still_works", return_value=True), patch(
-            "widget.QMessageBox"
-        ) as message_box, patch.object(w._tray_icon, "showMessage") as show_message:
-            message_box.Icon.Warning = object()
-            message_box.StandardButton.Ok = object()
-            w._on_playwright_cookie_done(
-                None,
-                "续期校验失败",
-                True,
-            )
+    def test_only_quota_errors_reach_the_hud_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "mimo-snapshot.json")
+            w = _make_widget(mimo_configured=True, snapshot_path=str(path),
+                             display_mode=OVERVIEW_MODE, expiry_date="2027-11-30")
+            self.addCleanup(w.close)
+            w._tp_error = "WLB unavailable"
+            w._gpt_error = "GPT unavailable"
+            w._supergpt_error = "SuperGPT unavailable"
+            w._on_fetch_done(w._mimo_source, {"ok": True, "data": _quota()})
+            fresh = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(fresh["plan_name"], "pro")
+            self.assertEqual(fresh["used_percentage"], 15)
+            self.assertEqual(fresh["used_amount"], "1.5M")
+            self.assertEqual(fresh["daily_used"], "0")
+            self.assertIsNone(fresh["balance"])
+            self.assertIsNone(fresh["error"])
+            self.assertEqual(fresh["expires_at"], "2027-11-30")
 
-        message_box.assert_not_called()
-        show_message.assert_called_once()
-        self.assertIn("仍可用", w._router_status)
-        self.assertIs(w._router_status_ok, True)
-        w.close()
-
-    def test_sso_timeout_is_nonblocking_but_never_reported_as_still_waiting(self):
-        for interactive in (False, True):
-            with self.subTest(interactive=interactive):
-                w = _make_widget(cookie="expired")
-                w._playwright_worker = Mock()
-                w._mimo_error = "HTTP 401"
-
-                with (
-                    patch.object(w, "_current_cookie_still_works") as probe,
-                    patch("widget.QMessageBox") as message_box,
-                    patch.object(w._tray_icon, "showMessage") as show_message,
-                    patch("widget.save_config") as save,
-                ):
-                    w._on_playwright_cookie_done(
-                        None,
-                        "小米账号 SSO 尚未完成，平台 Cookie 还未写入；请等待自动跳转",
-                        interactive,
-                    )
-
-                message_box.assert_not_called()
-                probe.assert_not_called()
-                save.assert_not_called()
-                self.assertIn("续期已结束", w._router_status)
-                self.assertIs(w._router_status_ok, False)
-                self.assertIn("登录窗口已关闭", show_message.call_args.args[1])
-                self.assertIn("重新打开", show_message.call_args.args[1])
-                self.assertEqual(w.cfg["cookie"], "expired")
-                self.assertEqual(w._mimo_error, "HTTP 401")
-                w.close()
-
-    def test_interactive_renew_is_blocked_while_worker_runs(self):
-        w = _make_widget(cookie="stale")
-        running_worker = Mock()
-        running_worker.isRunning.return_value = True
-        w._playwright_worker = running_worker
-
-        with patch.object(w, "_set_router_status") as set_status, patch.object(
-            w._tray_icon, "showMessage"
-        ) as show_message:
-            w._refresh_playwright_cookie(interactive=True)
-
-        set_status.assert_called_once()
-        self.assertIn("已有 Playwright 续期任务", set_status.call_args[0][0])
-        show_message.assert_called_once()
-        w._playwright_worker = None
-        w.close()
+            w._on_fetch_done(w._mimo_source, {"ok": False, "error": "HTTP 503"})
+            stale = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stale["used_amount"], fresh["used_amount"])
+            self.assertIn("HTTP 503", stale["error"])
+            self.assertNotIn("unavailable", stale["error"])
 
 
 class TestHeightSwitch(unittest.TestCase):
@@ -530,6 +581,15 @@ class TestOverviewPercentFormat(unittest.TestCase):
 
 
 class TestMiMoSettings(unittest.TestCase):
+    def test_region_round_trip(self):
+        dialog = SettingsDialog({})
+        self.addCleanup(dialog.close)
+        combo = dialog.mimo_region_combo
+        self.assertEqual(combo.currentData(), "cn")
+        self.assertEqual({combo.itemData(i) for i in range(combo.count())}, {"cn", "sgp", "ams"})
+        combo.setCurrentIndex(combo.findData("sgp"))
+        self.assertEqual(dialog.get_config()["mimo_region"], "sgp")
+
     def test_renew_button_fills_today_plus_30_days_for_save(self):
         original = {"expiry_date": "2027-02-01"}
         dialog = SettingsDialog(original)
@@ -662,7 +722,7 @@ class TestSuperGPTSettings(unittest.TestCase):
 
 class TestSuperGPTBalance(unittest.TestCase):
     def test_first_row_aligns_with_dual_bar_columns_without_overlap(self):
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake")
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True)
         try:
             self.assertEqual(TokenWidget._overview_row_metrics(0)[3], 111)
             for amount, currency in ((0, "USD"), (0, "CNY"), (123456789.12, "USD")):
@@ -947,12 +1007,11 @@ class TestOverviewExpiryRendering(unittest.TestCase):
         expiry_date = (datetime.now().date() + timedelta(days=days_left)).strftime("%Y-%m-%d")
         w = _make_widget(
             display_mode=OVERVIEW_MODE,
-            cookie="fake",
+            mimo_configured=True,
             expiry_date=expiry_date,
             expiry_alert_enabled=alert_enabled,
         )
-        w._plan_total = 1000
-        w._plan_used = 425
+        w._quota = _quota(425, 1000)
         painter = _OverviewPainter()
         def row_metrics(index):
             return 16, 38 + index * 34, 44 + index * 34, row_width if index == 0 else 228, 14
@@ -1028,17 +1087,22 @@ class TestMimoTooltipLines(unittest.TestCase):
     """MiMo tooltip builder returns plan percentage when data exists."""
 
     def test_with_plan_data(self):
-        w = _make_widget(cookie="fake")
-        w._plan_total = 1000
-        w._plan_used = 250
+        w = _make_widget(mimo_configured=True, expiry_date="2027-11-30")
+        w._quota = _quota(250, 1000)
         lines = w._build_mimo_tooltip_lines()
         joined = "\n".join(lines)
-        self.assertIn("Token Plan: 25.0%", joined)
+        self.assertIn("pro", joined)
+        self.assertIn("250", joined)
+        self.assertIn("750", joined)
+        self.assertIn("今日估算", joined)
+        self.assertIn("账期（UTC）", joined)
+        self.assertIn(w._quota["period"]["end_at"], joined)
+        self.assertIn("订阅到期（手填）: 2027-11-30", joined)
         w.close()
 
     def test_no_plan(self):
-        w = _make_widget(cookie="fake")
-        w._plan_total = 0
+        w = _make_widget(mimo_configured=True)
+        w._quota = None
         lines = w._build_mimo_tooltip_lines()
         self.assertNotIn("Token Plan", "\n".join(lines))
         w.close()
@@ -1321,17 +1385,16 @@ class TestOverviewTooltipLines(unittest.TestCase):
             w.close()
 
     def test_mimo_configured_no_data(self):
-        w = _make_widget(cookie="fake")
-        w._plan_total = 0
+        w = _make_widget(mimo_configured=True)
+        w._quota = None
         lines = w._build_overview_tooltip_lines()
         joined = "\n".join(lines)
         self.assertIn("Token Plan 剩余: --", joined)
         w.close()
 
     def test_mimo_with_data(self):
-        w = _make_widget(cookie="fake")
-        w._plan_total = 200
-        w._plan_used = 50
+        w = _make_widget(mimo_configured=True)
+        w._quota = _quota(50, 200)
         lines = w._build_overview_tooltip_lines()
         joined = "\n".join(lines)
         self.assertIn("Token Plan 剩余: 75.0%", joined)
@@ -1350,7 +1413,7 @@ class TestOverviewTooltipLines(unittest.TestCase):
 
     def test_error_included_via_apply(self):
         """Errors are appended by _apply_overview_tooltip_if_needed, not the builder."""
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake")
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True)
         w._mimo_error = "test error"
         w._tp_error = "api error"
         w._refresh_error_state()
@@ -1503,24 +1566,18 @@ class TestGPTCallback(unittest.TestCase):
         w._on_gpt_fetch_done({"ok": False, "data": None, "error": "请求超时"})
 
         self.assertIs(w._gpt_data, old_data)
+        self.assertIn("数据已过期", w._gpt_error)
         self.assertIn("继续显示上次数据", w._gpt_error)
         self.assertIn("请求超时", w.toolTip())
         w.close()
 
 
 class TestOverviewDenominatorZero(unittest.TestCase):
-    """_plan_used/_plan_total denominator-zero produces -- and empty bar."""
-
     def test_zero_denominator(self):
-        w = _make_widget(cookie="fake")
-        w._plan_total = 0
-        w._plan_used = 0
-        has_cookie = True
-        mimo_pct = (w._plan_used / w._plan_total * 100) if has_cookie and w._plan_total > 0 else None
-        self.assertIsNone(mimo_pct)
-        formatted = TokenWidget._format_overview_percent(mimo_pct, has_cookie)
-        self.assertEqual(formatted, "--")
-        w.close()
+        w = _make_widget(mimo_configured=True)
+        self.addCleanup(w.close)
+        w._quota = _quota(0, 0)
+        self.assertIn("Token Plan 剩余: --", w._build_overview_tooltip_lines())
 
 
 class TestOverviewRenderSmoke(unittest.TestCase):
@@ -1528,9 +1585,8 @@ class TestOverviewRenderSmoke(unittest.TestCase):
 
     def test_overview_render_no_clip(self):
         from PyQt6.QtGui import QImage
-        w = _make_widget(display_mode=OVERVIEW_MODE, cookie="fake", third_party_api_key="k", gpt_session_cookie="fake_gpt")
-        w._plan_total = 1000
-        w._plan_used = 300
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True, third_party_api_key="k", gpt_session_cookie="fake_gpt")
+        w._quota = _quota(300, 1000)
         w._tp_data = {"daily": {"used_percent": 35.0},
                        "used_percent": 55.0, "remaining_percent": 45.0,
                        "is_valid": True, "window": "7d", "total_percent": 100}

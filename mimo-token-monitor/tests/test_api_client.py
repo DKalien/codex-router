@@ -5,119 +5,111 @@ from unittest.mock import Mock, patch
 from api_client import (
     DEFAULT_THIRD_PARTY_BASE_URL,
     _third_party_usage_url,
+    fetch_mimo_quota,
     fetch_third_party_usage,
+    parse_mimo_utc,
     parse_third_party_usage,
 )
 
 
-class TestDirectUsageRequests(unittest.TestCase):
-    def test_direct_queries_keep_parameters_and_close_responses(self):
-        import api_client
-        cases = (
-            (api_client.fetch_balance, ("cookie",), api_client.BALANCE_URL, api_client._headers("cookie"), 10, {"balance": 12}),
-            (api_client.fetch_usage, ("cookie",), api_client.USAGE_URLS[0], api_client._headers("cookie"), 10, {"code": 0}),
-            (api_client.fetch_third_party_usage, ("https://example.test", "key"), "https://example.test/v1/usage", {"Authorization": "Bearer key"}, 15, {"rate_limits": [{"window": "7d", "limit": 100, "used": 1}]}),
-        )
-        for fetch, args, url, headers, timeout, payload in cases:
-            for status in (200, 401, "json_error"):
-                with self.subTest(fetch=fetch.__name__, status=status), patch("api_client.requests.Session") as factory:
-                    client = factory.return_value.__enter__.return_value
-                    count = len(api_client.USAGE_URLS) if fetch is api_client.fetch_usage and status == "json_error" else 1
-                    responses = [Mock(status_code=200 if status == "json_error" else status) for _ in range(count)]
-                    for response in responses:
-                        response.json.return_value = payload
-                        if status == "json_error":
-                            response.json.side_effect = ValueError("invalid JSON")
-                    client.get.side_effect = responses
-                    self.assertEqual(fetch(*args)["ok"], status == 200)
-                    self.assertIs(client.trust_env, False)
-                    if count == 1:
-                        expected = {"headers": headers, "timeout": timeout}
-                        expected["allow_redirects"] = False
-                        client.get.assert_called_once_with(url, **expected)
-                    for response in responses:
-                        response.close.assert_called_once()
+# Official example from /docs/zh-CN/api/asset/credits-get.
+MIMO_SAMPLE = {
+    "object": "token_plan", "plan_code": "pro",
+    "period": {"start_at": "2026-09-21 23:59:59", "end_at": "2027-09-21 23:59:59"},
+    "quota": {"total_credits": 10000000, "used_credits": 1500000, "remaining_credits": 8500000},
+    "auto_renew": False, "claw_enabled": False,
+}
 
-    def test_mimo_usage_fallback_closes_each_response(self):
-        import api_client
+
+class TestMimoQuota(unittest.TestCase):
+    def test_official_sample_per_region(self):
+        from datetime import timedelta, timezone
+
+        for region in ("cn", "sgp", "ams"):
+            with self.subTest(region=region), patch("api_client.requests.Session") as factory:
+                session = factory.return_value.__enter__.return_value
+                response = session.get.return_value.__enter__.return_value
+                response.status_code = 200
+                response.json.return_value = MIMO_SAMPLE
+
+                result = fetch_mimo_quota("tp-test", region)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["data"], {name: MIMO_SAMPLE[name] for name in
+                                                  ("object", "plan_code", "period", "quota")})
+                end = parse_mimo_utc(result["data"]["period"]["end_at"])
+                self.assertEqual(end.tzinfo, timezone.utc)
+                self.assertEqual(end.astimezone(timezone(timedelta(hours=8))).isoformat(),
+                                 "2027-09-22T07:59:59+08:00")
+                self.assertIs(session.trust_env, False)
+                session.get.assert_called_once_with(
+                    f"https://token-plan-{region}.xiaomimimo.com/v1/platform/token_plan",
+                    headers={"api-key": "tp-test"}, timeout=10, allow_redirects=False)
+                session.get.return_value.__exit__.assert_called_once()
+
+    def test_reject_unknown_region_or_wrong_key_before_request(self):
         with patch("api_client.requests.Session") as factory:
-            client = factory.return_value.__enter__.return_value
-            responses = [Mock(status_code=404), Mock(status_code=200)]
-            responses[1].json.return_value = {"data": {}}
-            client.get.side_effect = responses
-            self.assertTrue(api_client.fetch_usage("cookie")["ok"])
-            self.assertEqual(factory.call_count, 2)
-            self.assertIs(client.trust_env, False)
-            for response in responses:
-                response.close.assert_called_once()
-
-
-class TestMimoDiagnostics(unittest.TestCase):
-    def test_http_403_classifies_content_without_claiming_expired_cookie(self):
-        import api_client
-        for content_type, expected in (("text/html", "HTML"), ("application/json", "JSON")):
-            with self.subTest(content_type=content_type), patch("api_client.requests.Session") as factory:
-                response = Mock(status_code=403, headers={"Content-Type": content_type}, text="fake-secret")
-                factory.return_value.__enter__.return_value.get.return_value = response
-                result = api_client.fetch_balance("fake-secret")
+            for region, key in (("https://example.test", "tp-test"), ("cn", "sk-test"), ("cn", "")):
+                result = fetch_mimo_quota(key, region)
                 self.assertFalse(result["ok"])
-                self.assertFalse(result["auth_expired"])
-                self.assertEqual(result["status_code"], 403)
-                self.assertIn("/api/v1/balance", result["error"])
-                self.assertIn(expected, result["error"])
-                self.assertNotIn("fake-secret", str(result))
-                response.json.assert_not_called()
-                response.close.assert_called_once()
+                self.assertIsNone(result["data"])
+                self.assertNotIn("test", str(result))
+            factory.assert_not_called()
 
-    def test_balance_requires_valid_payload_and_preserves_zero(self):
-        import api_client
-        for payload, expected in (
-            ({"code": 0, "data": {"balance": 0}}, True),
-            ({"data": {"amount": "12.50"}}, True),
-            ({"data": 0}, True), ({"data": "0.0"}, True),
-            ({"code": 401, "message": "fake-secret"}, False),
-            ({"code": 403, "data": {"balance": 5}}, False),
-            ({"data": {}}, False), ({"balance": True}, False),
-            ({"balance": "nan"}, False), ({"balance": "not money"}, False),
-        ):
-            with self.subTest(payload=payload), patch("api_client.requests.Session") as factory:
-                response = Mock(status_code=200)
-                response.json.return_value = payload
-                factory.return_value.__enter__.return_value.get.return_value = response
-                result = api_client.fetch_balance("fake-secret")
-                self.assertIs(result["ok"], expected)
-                self.assertFalse(result["auth_expired"])
-                self.assertNotIn("fake-secret", str(result))
-
-    def test_usage_keeps_all_endpoint_failures_and_401_is_explicit(self):
-        import api_client
-        for status in (401, 403):
+    def test_documented_http_errors_and_redirects_never_echo_body(self):
+        # The official error guide defines HTTP statuses, not a JSON error schema.
+        for status in (301, 307, 401, 403, 429, 500, 503):
             with self.subTest(status=status), patch("api_client.requests.Session") as factory:
-                response = Mock(status_code=status, headers={"Content-Type": "text/html"})
-                factory.return_value.__enter__.return_value.get.return_value = response
-                result = api_client.fetch_usage("fake-secret")
+                get = factory.return_value.__enter__.return_value.get
+                response = get.return_value.__enter__.return_value
+                response.status_code, response.text = status, "tp-test"
+                result = fetch_mimo_quota("tp-test", "cn")
                 self.assertFalse(result["ok"])
-                self.assertIs(result["auth_expired"], status == 401)
-                self.assertEqual(len(result["attempts"]), 1 if status == 401 else 4)
-                self.assertIn("/api/v1/tokenPlan/usage", result["error"])
-                if status == 403:
-                    self.assertIn("/api/v1/tokenPlan/subscription/order", result["error"])
-                    self.assertIn("/api/v1/usage", result["error"])
-                self.assertNotIn("fake-secret", str(result))
+                self.assertIsNone(result["data"])
+                self.assertIn(str(status), result["error"])
+                self.assertNotIn("tp-test", str(result))
+                self.assertIs(get.call_args.kwargs["allow_redirects"], False)
+                response.json.assert_not_called()
 
-    def test_network_and_json_errors_never_echo_exception_details(self):
-        import api_client
-        import requests
-        for fetch in (api_client.fetch_balance, api_client.fetch_usage):
-            for error in (requests.exceptions.SSLError("fake-secret"),
-                          requests.exceptions.ReadTimeout("fake-secret"),
-                          ValueError("fake-secret")):
-                with self.subTest(fetch=fetch.__name__, error=type(error).__name__), patch("api_client.requests.Session") as factory:
-                    factory.return_value.__enter__.return_value.get.side_effect = error
-                    result = fetch("fake-secret")
-                    self.assertFalse(result["ok"])
-                    self.assertNotIn("fake-secret", str(result))
-                    self.assertFalse(result["auth_expired"])
+    def test_malformed_responses_are_unknown_and_overage_is_valid(self):
+        period, quota = MIMO_SAMPLE["period"], MIMO_SAMPLE["quota"]
+        cases = [
+            ({"code": 0, "data": MIMO_SAMPLE}, False),
+            ({**MIMO_SAMPLE, "period": {**period, "end_at": "invalid"}}, False),
+            ({**MIMO_SAMPLE, "period": {**period, "end_at": period["start_at"]}}, False),
+            ({**MIMO_SAMPLE, "plan_code": None}, False),
+            ({**MIMO_SAMPLE, "quota": {"used_credits": 0}}, False),
+            ({**MIMO_SAMPLE, "quota": {**quota, "used_credits": False}}, False),
+            ({**MIMO_SAMPLE, "quota": {**quota, "remaining_credits": -1}}, False),
+            ({**MIMO_SAMPLE, "quota": {"total_credits": 0, "used_credits": 0, "remaining_credits": 0}}, True),
+            ({**MIMO_SAMPLE, "quota": {**quota, "used_credits": 12000000, "remaining_credits": 0}}, True),
+        ]
+        for data, valid in cases:
+            with self.subTest(payload=data), patch("api_client.requests.Session") as factory:
+                response = factory.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+                response.status_code, response.json.return_value = 200, data
+                result = fetch_mimo_quota("tp-test", "cn")
+                self.assertIs(result["ok"], valid)
+                if valid:
+                    self.assertEqual(result["data"]["quota"], data["quota"])
+                else:
+                    self.assertIsNone(result["data"])
+
+    def test_network_and_json_errors_are_redacted(self):
+        from requests.exceptions import Timeout
+
+        with patch("api_client.requests.Session") as factory:
+            get = factory.return_value.__enter__.return_value.get
+            get.side_effect = Timeout("tp-test")
+            result = fetch_mimo_quota("tp-test", "cn")
+            self.assertFalse(result["ok"])
+            self.assertNotIn("tp-test", str(result))
+            get.side_effect = None
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.json.side_effect = ValueError("tp-test")
+            result = fetch_mimo_quota("tp-test", "cn")
+            self.assertFalse(result["ok"])
+            self.assertNotIn("tp-test", str(result))
 
 
 class TestThirdPartyUsageUrl(unittest.TestCase):
@@ -282,6 +274,14 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
                 self.assertFalse(result["ok"])
                 session.return_value.__enter__.return_value.get.assert_called_once()
                 response.close.assert_called_once()
+
+    @patch("api_client.requests.Session")
+    def test_malformed_json_closes_response(self, session):
+        response = Mock(status_code=200)
+        response.json.side_effect = ValueError("invalid JSON")
+        session.return_value.__enter__.return_value.get.return_value = response
+        self.assertFalse(fetch_third_party_usage("https://example.test", "test-key")["ok"])
+        response.close.assert_called_once()
 
     def test_invalid_urls_fail_before_any_request(self):
         from usage_url import LOOPBACK_HTTP_ENV
@@ -798,9 +798,10 @@ class TestFetchGPTWeeklyUsage(unittest.TestCase):
             self.assertEqual(dict(session.cookies), {})
             session.cookies.set("response-cookie", "secret")
             raise requests.exceptions.ConnectionError()
-        with (patch.object(session, "get", side_effect=fail),
-              patch("api_client.gpt_browser.fetch_gpt_response", return_value=Mock(status_code=200))):
-            api_client._gpt_get("https://example.test", {})
+        with patch.object(session, "get", side_effect=fail) as get:
+            with self.assertRaises(api_client.GPTQueryError):
+                api_client._gpt_get("https://example.test", {})
+        self.assertEqual(get.call_count, 2)
         self.assertEqual(dict(session.cookies), {})
 
     def test_transient_status_is_retried_once(self):
@@ -814,32 +815,17 @@ class TestFetchGPTWeeklyUsage(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
         unavailable.close.assert_called_once()
 
-    def test_network_failure_uses_browser_with_same_authentication(self):
-        import requests
-        from api_client import _gpt_get, GPT_USAGE_URL
-        headers = {"Authorization": "Bearer test-token", "ChatGPT-Account-ID": "test-account"}
-        browser_response = Mock(status_code=200)
-        with (patch("api_client._GPT_SESSION.get", side_effect=requests.exceptions.ProxyError("test-secret")) as get,
-              patch("api_client.gpt_browser.fetch_gpt_response", return_value=browser_response) as browser):
-            result = _gpt_get(GPT_USAGE_URL, headers)
-        self.assertIs(result, browser_response)
-        self.assertEqual(get.call_count, 2)
-        get.assert_called_with(GPT_USAGE_URL, headers=headers, timeout=15, allow_redirects=False)
-        browser.assert_called_once_with(GPT_USAGE_URL, headers)
-
-    def test_http_responses_do_not_start_browser(self):
+    def test_http_status_retries_only_transient_errors(self):
         from api_client import _gpt_get, GPT_USAGE_URL
         for status in (200, 302, 401, 403, 429, 503):
             with self.subTest(status=status):
                 responses = [Mock(status_code=status), Mock(status_code=status)]
-                with (patch("api_client._GPT_SESSION.get", side_effect=responses) as get,
-                      patch("api_client.gpt_browser.fetch_gpt_response") as browser):
+                with patch("api_client._GPT_SESSION.get", side_effect=responses) as get:
                     result = _gpt_get(GPT_USAGE_URL, {})
                 self.assertEqual(result.status_code, status)
                 self.assertEqual(get.call_count, 2 if status in (429, 503) else 1)
-                browser.assert_not_called()
 
-    def test_both_network_clients_fail_with_safe_source_reason(self):
+    def test_persistent_http_failure_reports_safe_source_reason(self):
         import requests
         from api_client import fetch_gpt_weekly_usage
         cases = (
@@ -855,13 +841,11 @@ class TestFetchGPTWeeklyUsage(unittest.TestCase):
                     return _gpt_get(GPT_USAGE_URL, {})
                 with (patch("api_client._gpt_try_local_auth", side_effect=auth),
                       patch("api_client._gpt_try_jsonl", return_value=None),
-                      patch("api_client._GPT_SESSION.get", side_effect=error_type("test-secret")),
-                      patch("api_client.gpt_browser.fetch_gpt_response",
-                            side_effect=requests.exceptions.RequestException("test-secret"))):
+                      patch("api_client._GPT_SESSION.get", side_effect=error_type("test-secret")) as get):
                     result = fetch_gpt_weekly_usage()
                 self.assertFalse(result["ok"])
                 self.assertIn(expected, result["error"])
-                self.assertIn("Chromium 兜底查询也未成功", result["error"])
+                self.assertEqual(get.call_count, 2)
                 self.assertNotIn("test-secret", result["error"])
 
     def test_session_cookie_uses_get(self):
@@ -1023,11 +1007,13 @@ class TestFetchGPTWeeklyUsage(unittest.TestCase):
                 json.dumps({"tokens": {"access_token": "test-token"}}), encoding="utf-8"
             )
             with (patch("api_client._GPT_SESSION.get", side_effect=requests.exceptions.ConnectionError) as get,
-                patch("api_client.gpt_browser.fetch_gpt_response", side_effect=requests.exceptions.RequestException),
                 patch("api_client._pl.Path.home", return_value=pathlib.Path(td))):
                 result = fetch_gpt_weekly_usage(session_cookie="test-cookie")
             self.assertTrue(result["ok"])
             self.assertEqual(get.call_count, 4)
+            self.assertIs(result["data"]["stale"], True)
+            self.assertEqual(result["data"]["observed_at"], entry["timestamp"])
+            self.assertEqual(len(result["data"]["source_errors"]), 2)
             self.assertEqual(result["data"]["source"], "local_jsonl")
             self.assertIsNone(result["data"]["primary"])
             self.assertEqual(result["data"]["used_percent"], 62.0)
@@ -1049,24 +1035,6 @@ class TestFetchGPTWeeklyUsage(unittest.TestCase):
                 patch("api_client._GPT_SESSION.get", return_value=resp)):
                 result = _gpt_try_local_auth()
             self.assertIsNone(result)
-
-
-class TestMimoLocalHttp(unittest.TestCase):
-    def test_redirect_is_not_followed_and_403_remains_a_separate_failure(self):
-        import api_client
-        with _LocalUsageServer(status=200, body=b'{"balance": 3}') as target:
-            with _LocalUsageServer(status=302, location=target.url) as entry:
-                with patch.object(api_client, "BALANCE_URL", entry.url):
-                    result = api_client.fetch_balance("fake-cookie")
-                self.assertFalse(result["ok"])
-                self.assertIn("未跟随", result["error"])
-                self.assertEqual(target.requests, 0)
-            with _LocalUsageServer(status=403) as entry:
-                with patch.object(api_client, "BALANCE_URL", entry.url):
-                    result = api_client.fetch_balance("fake-cookie")
-                self.assertEqual(result["status_code"], 403)
-                self.assertFalse(result["auth_expired"])
-                self.assertEqual(entry.requests, 1)
 
 
 if __name__ == "__main__":

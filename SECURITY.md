@@ -35,8 +35,8 @@ Codex Router Lite 的路由核心是一个本地 Node 服务和一个路由器�
 
 ## 桌面监控的本地数据
 
-`mimo-token-monitor/` 的 `config.py` 将 MiMo / ChatGPT Cookie 保存在外置 SQLite（或旧 JSON 回退）；
-Playwright 登录资料位于相同外置数据目录，Claude 模板另存于用户目录。这些均含凭据，不属于 GitHub 源码备份。
+`mimo-token-monitor/` 读取进程环境变量 `MIMO_API_KEY`，仅向所选区域的官方个人套餐主机发送该 Key。
+配置的 ChatGPT Session Cookie 保存在外置 SQLite（或旧 JSON 回退），Claude 模板另存于用户目录。这些本机资料均应按凭据保管。
 监控器的 WLB / SuperGPT Key 与 Router 共用，设置输入不回显现有 Key，保存复用 Router 的原子写入和私有 ACL；
 Key 通过子进程 stdin 传递，不出现在命令行、SQLite、快照或日志中。旧 Key 迁移成功前保留旧配置以便重试。
 环境变量可覆盖密钥，运行两边时应确保使用相同状态目录和一致的环境变量。

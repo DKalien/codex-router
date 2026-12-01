@@ -5,12 +5,12 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QTimer
-from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox
+from PyQt6.QtWidgets import QApplication, QMessageBox
 
 from code_sync import CODE_SYNC_RESULT_ENV, decode_sync_result
-from config import load_config, migrate_provider_keys, resolve_key_migration, save_config
+from config import load_config, migrate_provider_keys, resolve_key_migration
 from provider_keys import ProviderKeyError
-from widget import SettingsDialog, TokenWidget
+from widget import TokenWidget
 
 MUTEX_NAME = "MiMoTokenMonitor_SingleInstance"
 ACTIVATE_EVENT_NAME = "MiMoTokenMonitor_ActivateExistingInstance"
@@ -115,24 +115,11 @@ def initialize_window():
         QMessageBox.critical(None, "共享密钥迁移失败", str(exc))
         return None
 
-    if not cfg.get("cookie"):
-        dlg = SettingsDialog(cfg)
-        dlg.setWindowTitle("MiMo Token - 首次配置")
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            cfg = dlg.get_config()
-            save_config(cfg)
-        else:
-            return None
-
     widget = TokenWidget(cfg)
     widget.show()
     return widget
 
 def main() -> int:
-    # pythonw 没有 stderr，Playwright 驱动需要持久有效的文件描述符。
-    if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")
-
     mutex = check_single_instance()
     if mutex is None:
         activate_existing_instance()

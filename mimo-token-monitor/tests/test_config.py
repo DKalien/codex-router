@@ -43,7 +43,7 @@ class TestConfigStorage(unittest.TestCase):
 
     def test_save_and_load_sqlite(self):
         cfg = load_config()
-        cfg["cookie"] = "placeholder-cookie"
+        cfg["gpt_session_cookie"] = "placeholder-cookie"
         cfg["opacity"] = 0.71
         cfg["position"] = [12, 34]
         cfg["always_on_top"] = False
@@ -55,7 +55,7 @@ class TestConfigStorage(unittest.TestCase):
         self.assertTrue(os.path.exists(db_path))
 
         loaded = load_config()
-        self.assertEqual(loaded["cookie"], "placeholder-cookie")
+        self.assertEqual(loaded["gpt_session_cookie"], "placeholder-cookie")
         self.assertAlmostEqual(loaded["opacity"], 0.71)
         self.assertEqual(loaded["position"], [12, 34])
         self.assertFalse(loaded["always_on_top"])
@@ -71,14 +71,38 @@ class TestConfigStorage(unittest.TestCase):
         self.assertFalse(os.path.exists(wal))
         self.assertFalse(os.path.exists(shm))
 
+    def test_retired_sqlite_settings_are_ignored_and_dropped_on_save(self):
+        save_config({"refresh_interval": 120, "gpt_session_cookie": "configured"})
+        path = os.path.join(self.data_dir, "settings.db")
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.executemany(
+                "INSERT INTO settings(key, value_json) VALUES (?, ?)",
+                [("cookie", "not-json"), ("daily_baseline_usage", "100")],
+            )
+        cfg = load_config()
+        self.assertEqual(cfg["gpt_session_cookie"], "configured")
+        self.assertEqual(cfg["refresh_interval"], 120)
+        self.assertNotIn("cookie", cfg)
+        self.assertNotIn("daily_baseline_usage", cfg)
+        self.assertTrue(save_config(cfg))
+        with closing(sqlite3.connect(path)) as conn:
+            keys = {key for key, in conn.execute("SELECT key FROM settings")}
+        self.assertFalse(keys & {"cookie", "daily_baseline_usage"})
+
     def test_migrate_from_legacy_json_when_db_empty(self):
         os.makedirs(self.legacy_dir, exist_ok=True)
-        legacy_cfg = {"cookie": "legacy-placeholder", "opacity": 0.66}
+        legacy_cfg = {
+            "cookie": "retired", "playwright_auto_refresh": True, "playwright_refresh_interval": 600,
+            "daily_baseline_date": "2026-11-29", "daily_baseline_usage": 42,
+            "gpt_session_cookie": "legacy-placeholder", "opacity": 0.66,
+        }
         with open(os.path.join(self.legacy_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(legacy_cfg, f, ensure_ascii=False)
 
         cfg = load_config()
-        self.assertEqual(cfg["cookie"], "legacy-placeholder")
+        self.assertEqual(cfg["gpt_session_cookie"], "legacy-placeholder")
+        self.assertEqual(set(cfg) & set(legacy_cfg), {"gpt_session_cookie", "opacity"})
+        self.assertEqual(cfg["mimo_region"], "cn")
         self.assertAlmostEqual(cfg["opacity"], 0.66)
 
         db_path = os.path.join(self.data_dir, "settings.db")
@@ -86,16 +110,16 @@ class TestConfigStorage(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.legacy_dir, "config.json")))
 
         cfg2 = load_config()
-        self.assertEqual(cfg2["cookie"], "legacy-placeholder")
+        self.assertEqual(cfg2["gpt_session_cookie"], "legacy-placeholder")
 
         with open(os.path.join(self.legacy_dir, "config.json"), "w", encoding="utf-8") as f:
-            json.dump({"cookie": "stale-legacy-value"}, f, ensure_ascii=False)
-        self.assertEqual(load_config()["cookie"], "legacy-placeholder")
+            json.dump({"gpt_session_cookie": "stale-legacy-value"}, f, ensure_ascii=False)
+        self.assertEqual(load_config()["gpt_session_cookie"], "legacy-placeholder")
 
     def test_corrupt_db_value_falls_back_to_legacy(self):
         os.makedirs(self.legacy_dir, exist_ok=True)
         with open(os.path.join(self.legacy_dir, "config.json"), "w", encoding="utf-8") as f:
-            json.dump({"cookie": "legacy-after-corruption"}, f, ensure_ascii=False)
+            json.dump({"gpt_session_cookie": "legacy-after-corruption"}, f, ensure_ascii=False)
 
         db_path = os.path.join(self.data_dir, "settings.db")
         os.makedirs(self.data_dir, exist_ok=True)
@@ -103,22 +127,22 @@ class TestConfigStorage(unittest.TestCase):
             conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)")
             conn.execute(
                 "INSERT INTO settings(key, value_json) VALUES (?, ?)",
-                ("cookie", "not-json"),
+                ("gpt_session_cookie", "not-json"),
             )
 
         cfg = load_config()
-        self.assertEqual(cfg["cookie"], "legacy-after-corruption")
+        self.assertEqual(cfg["gpt_session_cookie"], "legacy-after-corruption")
 
     def test_legacy_fallback_when_db_dir_unusable(self):
         os.makedirs(self.legacy_dir, exist_ok=True)
-        legacy_cfg = {"cookie": "fallback-placeholder", "display_mode": "third_party"}
+        legacy_cfg = {"gpt_session_cookie": "fallback-placeholder", "display_mode": "third_party"}
         with open(os.path.join(self.legacy_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(legacy_cfg, f, ensure_ascii=False)
 
-        os.environ["MIMO_TOKEN_MONITOR_DATA_DIR"] = os.path.join(self._tmp, "no-access", "x")
+        os.environ["MIMO_TOKEN_MONITOR_DATA_DIR"] = os.path.join(self.legacy_dir, "config.json")
 
         cfg = load_config()
-        self.assertEqual(cfg["cookie"], "fallback-placeholder")
+        self.assertEqual(cfg["gpt_session_cookie"], "fallback-placeholder")
         self.assertEqual(cfg["display_mode"], "third_party")
 
     def test_save_fallback_atomic_json_when_db_unusable(self):
@@ -133,7 +157,7 @@ class TestConfigStorage(unittest.TestCase):
         os.environ["MIMO_TOKEN_MONITOR_DATA_DIR"] = bad_db_dir
 
         cfg = load_config()
-        cfg["cookie"] = "fallback-save-placeholder"
+        cfg["gpt_session_cookie"] = "fallback-save-placeholder"
         save_config(cfg)
 
         path = os.path.join(self.legacy_dir, "config.json")
@@ -141,12 +165,12 @@ class TestConfigStorage(unittest.TestCase):
 
         with open(path, "r", encoding="utf-8") as f:
             loaded = json.load(f)
-        self.assertEqual(loaded["cookie"], "fallback-save-placeholder")
+        self.assertEqual(loaded["gpt_session_cookie"], "fallback-save-placeholder")
         self.assertFalse(os.path.exists(path + ".tmp"))
 
     def test_unknown_fields_preserved(self):
         cfg = load_config()
-        cfg["cookie"] = "placeholder"
+        cfg["gpt_session_cookie"] = "placeholder"
         cfg["unknown_field"] = 123
         save_config(cfg)
 
@@ -155,7 +179,7 @@ class TestConfigStorage(unittest.TestCase):
 
     def test_old_keys_migrate_once_without_losing_other_settings(self):
         os.makedirs(self.legacy_dir, exist_ok=True)
-        legacy = {"cookie": "keep-cookie", "third_party_api_key": "current-wlb",
+        legacy = {"gpt_session_cookie": "keep-cookie", "third_party_api_key": "current-wlb",
                   "supergpt_api_key": "current-supergpt", "unrelated": 42}
         with open(os.path.join(self.legacy_dir, "config.json"), "w", encoding="utf-8") as stream:
             json.dump(legacy, stream)
@@ -172,13 +196,13 @@ class TestConfigStorage(unittest.TestCase):
         save_keys.assert_any_call({"supergpt-relay": "current-supergpt"}, enable=False)
         self.assertNotIn("third_party_api_key", cfg)
         self.assertNotIn("supergpt_api_key", cfg)
-        self.assertEqual(load_config()["cookie"], "keep-cookie")
+        self.assertEqual(load_config()["gpt_session_cookie"], "keep-cookie")
         self.assertEqual(load_config()["unrelated"], 42)
         with open(os.path.join(self.legacy_dir, "config.json"), encoding="utf-8") as stream:
             self.assertNotIn("third_party_api_key", json.load(stream))
 
     def test_failed_migration_preserves_old_settings_and_stops_cleanup(self):
-        cfg = {"third_party_api_key": "keep-key", "cookie": "keep-cookie"}
+        cfg = {"third_party_api_key": "keep-key", "gpt_session_cookie": "keep-cookie"}
         with patch("config.save_keys", side_effect=ProviderKeyError("写入失败")), \
              patch("config.read_persistent_key", return_value=""), \
              patch("config.env_override", return_value=""), \
@@ -197,7 +221,7 @@ class TestConfigStorage(unittest.TestCase):
         self.assertEqual(cfg["third_party_api_key"], "keep-key")
 
     def test_migration_keeps_different_router_key_and_reports_conflict(self):
-        cfg = {"third_party_api_key": "stale-key", "cookie": "keep"}
+        cfg = {"third_party_api_key": "stale-key", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.read_persistent_key", return_value="router-new"), \
              patch("config.env_override", return_value=""):
@@ -213,7 +237,7 @@ class TestConfigStorage(unittest.TestCase):
         self.assertEqual(cfg["third_party_api_key"], "stale-key")
 
     def test_migration_equal_value_cleans_without_write(self):
-        cfg = {"supergpt_api_key": "same-key", "cookie": "keep"}
+        cfg = {"supergpt_api_key": "same-key", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.read_persistent_key", return_value="same-key"), \
              patch("config.env_override", return_value=""):
@@ -222,7 +246,7 @@ class TestConfigStorage(unittest.TestCase):
         self.assertNotIn("supergpt_api_key", cfg)
 
     def test_migration_env_override_same_and_different(self):
-        cfg = {"third_party_api_key": "env-same", "cookie": "keep"}
+        cfg = {"third_party_api_key": "env-same", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.env_override", return_value="env-same"), \
              patch("config.read_persistent_key", return_value=""):
@@ -230,7 +254,7 @@ class TestConfigStorage(unittest.TestCase):
         save_keys.assert_not_called()
         self.assertNotIn("third_party_api_key", cfg)
 
-        cfg = {"third_party_api_key": "stale-key", "cookie": "keep"}
+        cfg = {"third_party_api_key": "stale-key", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.env_override", return_value="env-other"), \
              patch("config.read_persistent_key", return_value="persist-other"):
@@ -241,7 +265,7 @@ class TestConfigStorage(unittest.TestCase):
 
     def test_partial_failure_per_item_status_and_idempotent_retry(self):
         cfg = {"third_party_api_key": "wlb-old", "supergpt_api_key": "supergpt-old",
-               "cookie": "keep"}
+               "gpt_session_cookie": "keep"}
         writes = []
 
         def save_side_effect(keys, *, enable=True):
@@ -277,7 +301,7 @@ class TestConfigStorage(unittest.TestCase):
         self.assertEqual(cfg["supergpt_api_key"], "supergpt-old")
 
     def test_conflict_resolution_overwrite_and_keep(self):
-        cfg = {"third_party_api_key": "stale-key", "cookie": "keep"}
+        cfg = {"third_party_api_key": "stale-key", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.read_persistent_key", return_value="router-new"), \
              patch("config.env_override", return_value=""):
@@ -286,7 +310,7 @@ class TestConfigStorage(unittest.TestCase):
         save_keys.assert_not_called()
         self.assertNotIn("third_party_api_key", cfg)
 
-        cfg = {"third_party_api_key": "stale-key", "cookie": "keep"}
+        cfg = {"third_party_api_key": "stale-key", "gpt_session_cookie": "keep"}
         with patch("config.save_keys") as save_keys, \
              patch("config.read_persistent_key", return_value="router-new"), \
              patch("config.env_override", return_value=""):

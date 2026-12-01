@@ -2,6 +2,7 @@ import subprocess
 import sys
 import tempfile
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 import unittest
@@ -12,6 +13,27 @@ from process_utils import hidden_subprocess_kwargs
 
 
 class TestLauncher(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell monitor entry")
+    def test_monitor_command_checks_pythonw_launcher_exit_status(self):
+        with tempfile.TemporaryDirectory(prefix="monitor entry ") as temp:
+            root = Path(temp)
+            wrapper = root / "codex-router.ps1"
+            shutil.copyfile(Path(__file__).resolve().parents[2] / wrapper.name, wrapper)
+            launcher = root / "mimo-token-monitor" / "launcher.py"
+            launcher.parent.mkdir()
+            for shell in filter(None, map(shutil.which, ("powershell.exe", "pwsh.exe"))):
+                for status in (0, 7):
+                    with self.subTest(shell=shell, status=status):
+                        launcher.write_text(f"raise SystemExit({status})", encoding="utf-8")
+                        result = subprocess.run(
+                            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                             "-File", str(wrapper), "monitor"],
+                            cwd=root, capture_output=True, timeout=20,
+                        )
+                        self.assertEqual(result.returncode == 0, status == 0)
+                        if status:
+                            self.assertIn(b"status 7", result.stderr)
+
     def test_embedded_router_checkout_uses_lite_branch_without_overriding_explicit_values(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

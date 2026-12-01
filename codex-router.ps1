@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $Target = if ($env:MODEL_ROUTER_TARGET) { $env:MODEL_ROUTER_TARGET } else { "codex" }
 if ($Target -ne "codex") {
@@ -41,8 +41,14 @@ switch ($Command) {
     $Python = Get-Command pythonw.exe -ErrorAction SilentlyContinue
     if (-not $Python) { $Python = Get-Command python.exe -ErrorAction SilentlyContinue }
     if (-not $Python) { throw "运行 MiMo Token Monitor 需要 Python 3；请先安装 Python 并安装 mimo-token-monitor\requirements.txt。" }
-    & $Python.Source $Launcher
-    if ($LASTEXITCODE -ne 0) { throw "MiMo Token Monitor exited with status $LASTEXITCODE." }
+    $LauncherProcess = Start-Process -FilePath $Python.Source -ArgumentList ('"{0}"' -f $Launcher) -WindowStyle Hidden -PassThru
+    # Wait only for the short-lived launcher. Its widget child keeps running.
+    try {
+      $LauncherProcess.WaitForExit()
+      if ($LauncherProcess.ExitCode -ne 0) { throw "MiMo Token Monitor exited with status $($LauncherProcess.ExitCode)." }
+    } finally {
+      $LauncherProcess.Dispose()
+    }
   }
 }
 

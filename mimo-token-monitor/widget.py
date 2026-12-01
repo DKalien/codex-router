@@ -4,10 +4,11 @@ from PyQt6.QtWidgets import (
     QWidget, QMenu, QDialog, QFormLayout,
     QLineEdit, QSpinBox, QDoubleSpinBox, QPushButton,
     QCheckBox, QHBoxLayout, QVBoxLayout, QLabel, QMessageBox,
-    QApplication, QSystemTrayIcon, QComboBox, QDialogButtonBox,
+    QApplication, QSystemTrayIcon, QComboBox, QDialogButtonBox, QStyle,
 )
 from datetime import datetime, timedelta, timezone
 from copy import deepcopy
+import hashlib
 import json
 import math
 import os
@@ -24,8 +25,6 @@ from claude_profiles import (
     save_profiles,
 )
 from config import save_config
-import cookie_reader
-import playwright_session
 import provider_keys
 import router_control
 import snapshot_writer
@@ -79,12 +78,6 @@ def _fmt_tokens(n) -> str:
     if n >= 1_000:
         return f"{n / 1_000:.1f}K"
     return str(n)
-
-
-def _fmt_money(v) -> str:
-    if v is None:
-        return "--"
-    return f"¥{float(v):.2f}"
 
 
 def _expiry_days_left(expiry_date):
@@ -214,74 +207,27 @@ def _format_overview_reset_remaining(reset_at, reset_after=None) -> str:
     return f"{hours}小时{minutes}分"
 
 
-# ── Plan tier definitions ──────────────────────────────────────
-PLAN_TIERS = [
-    (82_000_000_000, "Max", 659),
-    (38_000_000_000, "Pro", 329),
-    (11_000_000_000, "Standard", 99),
-    (4_100_000_000, "Lite", 39),
-]
+def _mimo_source_id(api_key, region):
+    if not api_key:
+        return None
+    return f"{region}:{hashlib.sha256(api_key.encode()).hexdigest()}"
 
 
-def _get_plan_tier_info(total: int):
-    """Return (tier_name, monthly_price, cost_per_credit) based on total plan tokens."""
-    for credits, name, price in sorted(PLAN_TIERS, reverse=True):
-        if total >= credits * 0.95:
-            return name, price, price / credits
-    return None, None, None
-# ── Probe thread ────────────────────────────────────────────────
 class FetchWorker(QThread):
-    finished = pyqtSignal(dict, dict)
+    result_ready = pyqtSignal(str, dict)
 
-    def __init__(self, cookie):
+    def __init__(self, api_key, region, source):
         super().__init__()
-        self.cookie = cookie
+        self.api_key = api_key
+        self.region = region
+        self.source = source
 
     def run(self):
-        bal = api_client.fetch_balance(self.cookie)
-        usage = api_client.fetch_usage(self.cookie)
-        self.finished.emit(bal, usage)
-
-
-class PlaywrightCookieWorker(QThread):
-    """Refresh the persistent Playwright session away from the UI thread."""
-
-    # Avoid clashing with QThread.finished(); deliver (cookie, error, interactive).
-    result_ready = pyqtSignal(object, object, bool)
-
-    def __init__(
-        self,
-        interactive: bool = False,
-        previous_cookie: str | None = None,
-        parent=None,
-    ):
-        super().__init__(parent)
-        self.interactive = interactive
-        self.previous_cookie = previous_cookie
-
-    @staticmethod
-    def _cookie_is_usable(cookie: str) -> bool:
-        result = api_client.fetch_balance(cookie)
-        if result.get("ok"):
-            return True
-        if result.get("auth_expired"):
-            return False
-        raise playwright_session.PlaywrightSessionError(
-            "MiMo Cookie 校验未通过：" + (result.get("error") or "未知错误")
-        )
-
-    def run(self):
-        try:
-            cookie, error = playwright_session.refresh_cookie(
-                interactive=self.interactive,
-                timeout_seconds=180 if self.interactive else 30,
-                previous_cookie=self.previous_cookie,
-                cookie_validator=self._cookie_is_usable,
-            )
-        except Exception as exc:  # noqa: BLE001 - worker must always emit
-            cookie, error = None, f"Playwright 续期异常（{type(exc).__name__}）"
-        self.result_ready.emit(cookie, error, self.interactive)
-
+        result = api_client.fetch_mimo_quota(self.api_key, self.region)
+        if result["ok"]:
+            result["sample_date"] = datetime.now().date().isoformat()
+        self.api_key = ""
+        self.result_ready.emit(self.source, result)
 
 
 # ── Third-party usage probe thread ──────────────────────────────
@@ -405,17 +351,13 @@ class SettingsDialog(QDialog):
 
         layout = QFormLayout(self)
 
-        self.cookie_edit = QLineEdit(cfg.get("cookie", ""))
-        self.cookie_edit.setPlaceholderText("手动粘贴或点击右侧按钮从浏览器自动导入")
-
-        import_btn = QPushButton("从浏览器导入")
-        import_btn.setFixedWidth(110)
-        import_btn.clicked.connect(self._import_cookie)
-
-        cookie_row = QHBoxLayout()
-        cookie_row.addWidget(self.cookie_edit)
-        cookie_row.addWidget(import_btn)
-        layout.addRow("Cookie:", cookie_row)
+        self.mimo_region_combo = QComboBox()
+        for region in api_client.MIMO_REGIONS:
+            self.mimo_region_combo.addItem(region.upper(), region)
+        self.mimo_region_combo.setCurrentIndex(
+            self.mimo_region_combo.findData(cfg.get("mimo_region", "cn"))
+        )
+        layout.addRow("MiMo 套餐区域:", self.mimo_region_combo)
 
         self.interval_spin = QSpinBox()
         self.interval_spin.setRange(60, 3600)
@@ -423,17 +365,6 @@ class SettingsDialog(QDialog):
         self.interval_spin.setValue(cfg.get("refresh_interval", 300))
         self.interval_spin.setSuffix(" 秒")
         layout.addRow("刷新间隔:", self.interval_spin)
-
-        self.playwright_check = QCheckBox("Playwright 自动续期")
-        self.playwright_check.setChecked(cfg.get("playwright_auto_refresh", True))
-        layout.addRow("登录保持:", self.playwright_check)
-
-        self.playwright_interval_spin = QSpinBox()
-        self.playwright_interval_spin.setRange(3600, 86400)
-        self.playwright_interval_spin.setSingleStep(3600)
-        self.playwright_interval_spin.setValue(cfg.get("playwright_refresh_interval", 21600))
-        self.playwright_interval_spin.setSuffix(" 秒")
-        layout.addRow("续期间隔:", self.playwright_interval_spin)
 
         self.opacity_spin = QDoubleSpinBox()
         self.opacity_spin.setRange(0.3, 1.0)
@@ -449,9 +380,9 @@ class SettingsDialog(QDialog):
         expiry_row = QHBoxLayout()
         expiry_row.addWidget(self.expiry_edit, 1)
         expiry_row.addWidget(renew_btn)
-        layout.addRow("有效期至:", expiry_row)
+        layout.addRow("订阅到期（手填）:", expiry_row)
 
-        self.expiry_alert_check = QCheckBox("有效期小于等于 3 天时显示红色")
+        self.expiry_alert_check = QCheckBox("距手填订阅到期日不足或等于 3 天时显示红色")
         self.expiry_alert_check.setChecked(cfg.get("expiry_alert_enabled", True))
         layout.addRow("到期提醒:", self.expiry_alert_check)
 
@@ -486,10 +417,8 @@ class SettingsDialog(QDialog):
         layout.addRow("GPT Session Cookie:", self.gpt_session_cookie_edit)
 
         hint = QLabel(
-            "自动导入: Edge 快捷方式末尾加 --remote-debugging-port=9222 --remote-allow-origins=*，重启浏览器后点击按钮\n"
-            "手动导入: F12 → Network → 刷新页面 → 点任意请求 → 复制 Cookie 头\n\n"
-            "Playwright 自动续期: 使用独立浏览器配置定时刷新登录状态；首次或失效时可能需要验证码\n"
-            "有效期至: 可手动填写，或点击「续费」填入今天加 30 天的日期，再点击保存\n"
+            "MiMo：从启动悬浮窗的进程环境读取 MIMO_API_KEY。请使用个人 Token Plan 的 tp- 专属密钥，区域须与控制台 Base URL 一致。\n"
+            "订阅到期：可手动记录；账单周期由额度接口返回。\n"
             "快照路径: 填写后会生成 JSON 供 claude-hud 读取显示用量\n"
             "WLB: 填写 Base URL 和 API Key 后可点击标题栏切换图标显示第三方用量\n"
             "WLB / SuperGPT API Key: 与 Router 共用，保存后双方生效；留空保持不变\n"
@@ -580,36 +509,9 @@ class SettingsDialog(QDialog):
         if self._keys_worker is None:
             super().reject()
 
-    def _import_cookie(self):
-        cookie_str, error = cookie_reader.import_cookie_from_browser()
-        if not cookie_str:
-            QMessageBox.warning(self, "导入失败", error or "无法从浏览器读取 Cookie")
-            return
-
-        # 验证 cookie 是否有效
-        result = api_client.fetch_balance(cookie_str)
-        if result["ok"]:
-            self.cookie_edit.setText(cookie_str)
-            QMessageBox.information(self, "导入成功", "Cookie 已从浏览器读取并验证有效")
-        elif "过期" in (result.get("error") or ""):
-            QMessageBox.warning(
-                self, "Cookie 已过期",
-                "浏览器中的 Cookie 也已过期，请先在浏览器中重新登录\n"
-                "platform.xiaomimimo.com，然后重试",
-            )
-        else:
-            # 网络错误等：仍然填入，让用户自行判断
-            self.cookie_edit.setText(cookie_str)
-            QMessageBox.warning(
-                self, "导入成功但验证失败",
-                f"Cookie 已读取，但验证时出错：{result.get('error', '未知错误')}\n已填入，请手动确认",
-            )
-
     def get_config(self) -> dict:
-        self.cfg["cookie"] = self.cookie_edit.text().strip()
+        self.cfg["mimo_region"] = self.mimo_region_combo.currentData()
         self.cfg["refresh_interval"] = self.interval_spin.value()
-        self.cfg["playwright_auto_refresh"] = self.playwright_check.isChecked()
-        self.cfg["playwright_refresh_interval"] = self.playwright_interval_spin.value()
         self.cfg["opacity"] = self.opacity_spin.value()
         self.cfg["expiry_date"] = self.expiry_edit.text().strip()
         self.cfg["expiry_alert_enabled"] = self.expiry_alert_check.isChecked()
@@ -856,25 +758,16 @@ class TokenWidget(QWidget):
         self._pi_route: str | None = None
         self._router_poll_timer = QTimer(self)
         self._router_poll_timer.timeout.connect(self._refresh_router_state)
-        self._playwright_worker: PlaywrightCookieWorker | None = None
-        self._playwright_timer = QTimer(self)
-        self._playwright_timer.timeout.connect(self._refresh_playwright_cookie)
-        self._playwright_recovery_attempted = False
-
-        # Data from API
-        self._balance: float | None = None
-        self._plan_total = 0       # total plan credits (limit)
-        self._plan_used = 0        # total plan used
-        self._month_used = 0       # this month used
-        self._month_limit = 0      # this month limit
-        # Pay-as-you-go
-        self._payg_tokens = 0
-        self._payg_input = 0
-        self._payg_output = 0
-        self._payg_total_cost: float | None = None
-        self._payg_month_cost: float | None = None
-        # Daily usage
-        self._daily_used = 0  # Today's token usage
+        self._worker: FetchWorker | None = None
+        self._mimo_source = self._sync_mimo_baseline_source(
+            os.environ.get("MIMO_API_KEY", "").strip(), cfg.get("mimo_region", "cn")
+        )
+        self._quota: dict | None = None
+        self._mimo_checked_at: datetime | None = None
+        self._daily_timer = QTimer(self)
+        self._daily_timer.setSingleShot(True)
+        self._daily_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._daily_timer.timeout.connect(self._on_daily_timer)
 
         # Third-party usage state
         self._tp_data: dict | None = None
@@ -905,11 +798,6 @@ class TokenWidget(QWidget):
         self._timer.timeout.connect(self._do_fetch)
         interval_ms = cfg.get("refresh_interval", 300) * 1000
         self._timer.start(interval_ms)
-        if cfg.get("playwright_auto_refresh", True):
-            playwright_interval_ms = max(
-                3600, int(cfg.get("playwright_refresh_interval", 21600))
-            ) * 1000
-            self._playwright_timer.start(playwright_interval_ms)
 
         # 系统托盘
         self._setup_tray()
@@ -992,29 +880,27 @@ class TokenWidget(QWidget):
         bar_width = (228 - DUAL_BAR_GAP) // 2 if index == 0 else 228
         return row_x, label_y, bar_y, bar_width, 14
 
+    def _mimo_used_percent(self):
+        if self._quota is None:
+            return None
+        quota = self._quota["quota"]
+        total = quota["total_credits"]
+        return (total - quota["remaining_credits"]) / total * 100 if total else None
+
     def _build_mimo_tooltip_lines(self) -> list:
-        lines = []
-        if self._balance is not None and self._balance != 0:
-            lines.append(f"余额: {_fmt_money(self._balance)}")
-        if self._plan_total > 0:
-            pct = self._plan_used / self._plan_total * 100
-            remaining = self._plan_total - self._plan_used
-            lines.append(f"Token Plan: {pct:.1f}%")
-            lines.append(f"已用: {_fmt_tokens(self._plan_used)}")
-            lines.append(f"总额: {_fmt_tokens(self._plan_total)}")
-            lines.append(f"剩余: {_fmt_tokens(max(0, remaining))}")
-            _, _, cost_per_credit = _get_plan_tier_info(self._plan_total)
-            if cost_per_credit:
-                used_cost = self._plan_used * cost_per_credit
-                lines.append(f"已用折合 ≈ ¥{used_cost:.2f}")
-            if self._daily_used > 0:
-                lines.append(f"今日已用 {_fmt_tokens(self._daily_used)}")
-            expiry_date = _format_expiry(self.cfg.get("expiry_date", ""))
-            lines.append(f"有效期至: {expiry_date}")
-        if self._month_limit > 0:
-            m_pct = self._month_used / self._month_limit * 100
-            lines.append(f"本月: {_fmt_tokens(self._month_used)} / {_fmt_tokens(self._month_limit)} ({m_pct:.1f}%)")
-        return lines
+        if self._quota is None:
+            return []
+        quota = self._quota["quota"]
+        period = self._quota["period"]
+        return [
+            f"Token Plan: {self._quota['plan_code']}",
+            f"已用: {quota['used_credits']:,} 积分",
+            f"总额: {quota['total_credits']:,} 积分",
+            f"剩余: {quota['remaining_credits']:,} 积分",
+            f"今日估算: {_fmt_tokens(self._daily_used)} 积分（自本地当日首次成功采样起）",
+            f"账期（UTC）: {period['start_at']} 至 {period['end_at']}",
+            f"订阅到期（手填）: {_format_expiry(self.cfg.get('expiry_date'))}",
+        ]
 
     def _build_third_party_tooltip_lines(self) -> list:
         lines = ["WLB"]
@@ -1047,9 +933,9 @@ class TokenWidget(QWidget):
             stale = "（数据已过期，继续显示上次余额）" if self._supergpt_balance else ""
             detail = self._error_display_detail("SuperGPT", self._supergpt_error)
             lines.append(f"SuperGPT{stale}: {detail}")
-        has_cookie = bool(self.cfg.get("cookie", "").strip())
-        mimo_pct = (self._plan_used / self._plan_total * 100) if has_cookie and self._plan_total > 0 else None
-        lines.append(f"Token Plan 剩余: {self._format_overview_percent(mimo_pct, has_cookie)}")
+        lines.append(f"Token Plan 剩余: {self._format_overview_percent(self._mimo_used_percent(), bool(self._mimo_source))}")
+        if self._quota is not None:
+            lines.extend(self._build_mimo_tooltip_lines())
         has_api_key = self._tp_key_configured
         tp_weekly = self._tp_data if has_api_key and isinstance(self._tp_data, dict) else None
         tp_daily = tp_weekly.get("daily") if isinstance(tp_weekly, dict) else None
@@ -1131,11 +1017,12 @@ class TokenWidget(QWidget):
         """Initialize system tray icon and menu."""
         # 兼容 PyInstaller 打包后的路径
         base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-        icon_path = os.path.join(base_path, "icon.ico")
-        if os.path.exists(icon_path):
-            self._tray_icon = QSystemTrayIcon(QIcon(icon_path), self)
-        else:
-            self._tray_icon = QSystemTrayIcon(self)
+        icon = QIcon(os.path.join(base_path, "icon.ico"))
+        if icon.pixmap(16, 16).isNull():
+            icon = self.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
+        QApplication.setWindowIcon(icon)
+        self.setWindowIcon(icon)
+        self._tray_icon = QSystemTrayIcon(icon, self)
 
         # 托盘右键菜单
         tray_menu = QMenu(self)
@@ -1151,16 +1038,6 @@ class TokenWidget(QWidget):
         refresh_act = QAction("刷新", self)
         refresh_act.triggered.connect(self._do_fetch)
         tray_menu.addAction(refresh_act)
-
-        import_act = QAction("从浏览器导入", self)
-        import_act.triggered.connect(self._import_cookie_quick)
-        tray_menu.addAction(import_act)
-
-        renew_act = QAction("Playwright 续期", self)
-        renew_act.triggered.connect(
-            lambda _checked=False: self._refresh_playwright_cookie(interactive=True)
-        )
-        tray_menu.addAction(renew_act)
 
         self._setup_claude_profile_menu(tray_menu)
 
@@ -1836,15 +1713,10 @@ class TokenWidget(QWidget):
         self._switch_rect = QRect(int(switch_x), int(switch_y), 18, switch_h)
         self._draw_switch_icon(p, self._switch_rect)
 
-        # Balance on the right (MiMo mode only)
-        if display_mode == MIMO_MODE and self._balance is not None and self._balance != 0:
-            p.setPen(QPen(ACCENT_GREEN))
-            p.drawText(150, 22, _fmt_money(self._balance))
-
         # 置顶按钮
         self._pin_btn_rect = self._draw_pin_button(p)
 
-        # 刷新按钮（从浏览器导入）
+        # 刷新按钮
         self._refresh_btn_rect = self._draw_refresh_button(p)
 
         # 最小化按钮（右上角 ─ 符号）
@@ -1859,74 +1731,27 @@ class TokenWidget(QWidget):
             self._paint_overview(p)
         elif display_mode == THIRD_PARTY_MODE:
             self._paint_third_party(p)
-        elif self._plan_total > 0:
-            pct = self._plan_used / self._plan_total
-            pct_text = self._format_overview_percent(pct * 100, True)
-
-            p.drawText(16, 42, "Token Plan")
-            p.drawText(200, 42, pct_text)
-
-            self._draw_usage_progress_bar(p, pct)
+        elif self._quota is not None:
+            quota = self._quota["quota"]
+            used_percent = self._mimo_used_percent()
+            p.drawText(16, 42, f"Token Plan · {self._quota['plan_code']}")
+            p.drawText(200, 42, self._format_overview_percent(used_percent, True))
+            self._draw_usage_progress_bar(p, used_percent / 100 if used_percent is not None else None)
 
             p.setPen(QPen(TEXT_COLOR))
-            p.drawText(16, 80, f"{_fmt_tokens(self._plan_used)} / {_fmt_tokens(self._plan_total)}")
-            remaining = self._plan_total - self._plan_used
-            p.drawText(100, 66, 144, 16,
-                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                       f"剩余: {_fmt_tokens(max(0, remaining))}")
-
-            plan_name, price, cost_per_credit = _get_plan_tier_info(self._plan_total)
-            if cost_per_credit:
-                used_cost = self._plan_used * cost_per_credit
-                p.drawText(16, 82, 228, 16,
-                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                           f"{plan_name} 套餐 ¥{used_cost:.2f} / ¥{price}")
-
-            # Display daily usage (show even if 0)
-            if self._plan_total > 0:  # Only show when we have plan data
-                p.setPen(QPen(ACCENT_GREEN))
-                daily_text = _fmt_tokens(self._daily_used) if self._daily_used > 0 else "0"
-
-                # Calculate daily cost
-                _, _, cost_per_credit = _get_plan_tier_info(self._plan_total)
-                if cost_per_credit and self._daily_used > 0:
-                    daily_cost = self._daily_used * cost_per_credit
-                    p.drawText(16, 98, 228, 16,
-                               Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                               f"今日已用: {daily_text} / ¥{daily_cost:.2f}")
-                else:
-                    p.drawText(16, 98, 228, 16,
-                               Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                               f"今日已用: {daily_text}")
-
-            expiry_date = _format_expiry(self.cfg.get("expiry_date", ""))
-            expiry_days_left = _expiry_days_left(self.cfg.get("expiry_date", ""))
-            alert_enabled = self.cfg.get("expiry_alert_enabled", True)
-            expiry_color = (
-                ACCENT_RED
-                if alert_enabled and expiry_days_left is not None and expiry_days_left <= 3
-                else DIM
-            )
-            p.setPen(QPen(expiry_color))
-            p.drawText(16, 124, f"有效期至 {expiry_date}")
-
-        elif self._payg_tokens > 0 or self._payg_total_cost:
-            # Pay-as-you-go display
-            p.drawText(16, 42, "按量付费")
-            p.setPen(QPen(TEXT_COLOR))
-            if self._payg_tokens > 0:
-                p.drawText(16, 62, f"总用量: {_fmt_tokens(self._payg_tokens)}")
-                p.drawText(16, 78, f"输入: {_fmt_tokens(self._payg_input)}  输出: {_fmt_tokens(self._payg_output)}")
-            if self._payg_total_cost:
-                p.drawText(16, 96, f"总费用: ¥{self._payg_total_cost}")
-            if self._payg_month_cost:
-                p.setPen(QPen(DIM))
-                p.drawText(140, 96, f"本月: ¥{self._payg_month_cost}")
-
-        elif self._balance is not None and self._balance != 0:
-            p.drawText(16, 50, f"余额: {_fmt_money(self._balance)}")
+            p.drawText(16, 78, f"已用 {_fmt_tokens(quota['used_credits'])} / {_fmt_tokens(quota['total_credits'])}")
+            p.drawText(133, 66, 111, 16, Qt.AlignmentFlag.AlignRight,
+                       f"剩余 {_fmt_tokens(quota['remaining_credits'])}")
+            p.setPen(QPen(ACCENT_GREEN))
+            p.drawText(16, 94, f"今日估算: {_fmt_tokens(self._daily_used)} 积分")
             p.setPen(QPen(DIM))
-            p.drawText(16, 70, "暂无用量数据")
+            end_date = self._quota["period"]["end_at"].split()[0]
+            p.drawText(16, 109, f"账期结束（UTC） {end_date}")
+            expiry = self.cfg.get("expiry_date")
+            days_left = _expiry_days_left(expiry)
+            if self.cfg.get("expiry_alert_enabled", True) and days_left is not None and days_left <= 3:
+                p.setPen(QPen(ACCENT_RED))
+            p.drawText(16, 124, f"订阅到期（手填） {_format_expiry(expiry)}")
         else:
             p.setPen(QPen(DIM))
             p.drawText(16, 50, "等待数据...")
@@ -2013,7 +1838,7 @@ class TokenWidget(QWidget):
         return btn_rect
 
     def _draw_refresh_button(self, p: QPainter):
-        """绘制从浏览器导入按钮（刷新图标），返回按钮区域 QRect。"""
+        """绘制刷新按钮，返回按钮区域 QRect。"""
         btn_size = 20
         btn_margin = 8
         gap = 4  # 与最小化按钮的间距
@@ -2169,17 +1994,14 @@ class TokenWidget(QWidget):
         """Paint the overview page listing all available data sources."""
         overview_font = QFont("Microsoft YaHei", 9)
         p.setFont(overview_font)
-        has_cookie = bool(self.cfg.get("cookie", "").strip())
         has_api_key = self._tp_key_configured
         has_gpt = bool(self.cfg.get("gpt_session_cookie", "").strip()) or isinstance(self._gpt_data, dict)
 
         rows: list[tuple[str, bool, object]] = [
             (
                 "Mimo",
-                has_cookie,
-                (self._plan_used / self._plan_total * 100)
-                if has_cookie and self._plan_total > 0
-                else None,
+                bool(self._mimo_source),
+                self._mimo_used_percent(),
             ),
             (
                 "WLB",
@@ -2623,7 +2445,7 @@ class TokenWidget(QWidget):
         else:
             detail = result.get("error", "GPT \u7528\u91cf\u67e5\u8be2\u5931\u8d25")
             self._gpt_error = (
-                f"刷新失败，继续显示上次数据：{detail}"
+                f"数据已过期，继续显示上次数据：{detail}"
                 if self._gpt_data is not None
                 else detail
             )
@@ -2645,9 +2467,9 @@ class TokenWidget(QWidget):
                 self._set_always_on_top(not self._always_on_top)
                 e.accept()
                 return
-            # 检测是否点击刷新按钮（从浏览器导入）
+            # 检测是否点击刷新按钮
             if hasattr(self, '_refresh_btn_rect') and self._refresh_btn_rect.contains(e.pos()):
-                self._import_cookie_quick()
+                self._do_fetch()
                 e.accept()
                 return
             # 检测是否点击最小化按钮
@@ -2793,18 +2615,14 @@ class TokenWidget(QWidget):
                 3000,
             )
             return
-        if self._playwright_worker is not None and self._playwright_worker.isRunning():
-            self._tray_icon.showMessage(
-                "Playwright 续期", "续期任务结束后再退出；可先关闭登录浏览器",
-                QSystemTrayIcon.MessageIcon.Warning, 3000,
-            )
-            return
         self._restart_requested = restart
         self._exit_requested = True
         self.setEnabled(False)
         self._timer.stop()
-        self._playwright_timer.stop()
+        self._daily_timer.stop()
         self._router_poll_timer.stop()
+        if self._worker is not None:
+            self._worker.wait()
         if self._supergpt_worker is not None:
             self._supergpt_worker.requestInterruption()
             self._supergpt_worker.wait()
@@ -2823,16 +2641,6 @@ class TokenWidget(QWidget):
         refresh_act = QAction("刷新", self)
         refresh_act.triggered.connect(self._do_fetch)
         menu.addAction(refresh_act)
-
-        import_act = QAction("从浏览器导入", self)
-        import_act.triggered.connect(self._import_cookie_quick)
-        menu.addAction(import_act)
-
-        renew_act = QAction("Playwright 续期", self)
-        renew_act.triggered.connect(
-            lambda _checked=False: self._refresh_playwright_cookie(interactive=True)
-        )
-        menu.addAction(renew_act)
 
         settings_act = QAction("设置", self)
         settings_act.triggered.connect(self._open_settings)
@@ -2853,255 +2661,77 @@ class TokenWidget(QWidget):
         menu.move(pos)
         menu.exec(pos)
 
-    # ── Import ──────────────────────────────────────────────────
-    def _import_cookie_quick(self):
-        """从浏览器快速导入 Cookie，自动保存并刷新数据。"""
-        if self._exit_requested:
-            return
-        cookie_str, error = cookie_reader.import_cookie_from_browser()
-        if not cookie_str:
-            QMessageBox.warning(self, "导入失败", error or "无法从浏览器读取 Cookie")
-            return
-
-        # 验证 cookie 是否有效
-        result = api_client.fetch_balance(cookie_str)
-        if result["ok"]:
-            # 保存到配置并刷新
-            self.cfg["cookie"] = cookie_str
-            self._playwright_recovery_attempted = False
-            save_config(self.cfg)
-            QMessageBox.information(self, "导入成功", "Cookie 已从浏览器读取并验证有效，正在刷新数据...")
-            self._do_fetch()
-        elif "过期" in (result.get("error") or ""):
-            QMessageBox.warning(
-                self, "Cookie 已过期",
-                "浏览器中的 Cookie 也已过期，请先在浏览器中重新登录\n"
-                "platform.xiaomimimo.com，然后重试",
-            )
-        else:
-            # 网络错误等：仍然保存，让用户自行判断
-            self.cfg["cookie"] = cookie_str
-            save_config(self.cfg)
-            QMessageBox.warning(
-                self, "导入成功但验证失败",
-                f"Cookie 已读取，但验证时出错：{result.get('error', '未知错误')}\n已保存，请手动确认",
-            )
-            self._do_fetch()
-
-    def _refresh_playwright_cookie(
-        self,
-        interactive: bool = False,
-        require_cookie_change: bool = False,
-    ):
-        """Refresh the isolated Playwright login and replace the saved Cookie."""
-        if self._exit_requested:
-            return
-        if not interactive and not self.cfg.get("playwright_auto_refresh", True):
-            return
-        if self._playwright_worker is not None and self._playwright_worker.isRunning():
-            if interactive:
-                message = "已有 Playwright 续期任务正在进行，请稍候"
-                self._set_router_status(message, ok=False, clear_after=4000)
-                self._tray_icon.showMessage(
-                    "Playwright 续期",
-                    message,
-                    QSystemTrayIcon.MessageIcon.Warning,
-                    3000,
-                )
-            return
-
-        previous_cookie = self.cfg.get("cookie", "") if require_cookie_change else None
-        if interactive:
-            status = "正在打开登录浏览器，请在窗口中完成登录..."
-            self._set_router_status(status)
-            self._tray_icon.showMessage(
-                "Playwright 续期",
-                "已打开独立 Chromium，请在该窗口中完成 MiMo 登录或验证码；它不共享内置浏览器登录状态",
-                QSystemTrayIcon.MessageIcon.Information,
-                5000,
-            )
-        else:
-            self._set_router_status("正在自动续期 Cookie...")
-        self._playwright_worker = PlaywrightCookieWorker(
-            interactive,
-            previous_cookie,
-            self,
-        )
-        self._playwright_worker.result_ready.connect(self._on_playwright_cookie_done)
-        self._playwright_worker.start()
-
-    def _current_cookie_still_works(self) -> bool:
-        """Best-effort check whether the saved Cookie can still call MiMo."""
-        cookie = (self.cfg.get("cookie") or "").strip()
-        if not cookie:
-            return False
-        try:
-            result = api_client.fetch_balance(cookie)
-        except Exception:
-            return False
-        return bool(result.get("ok"))
-
-    @staticmethod
-    def _is_playwright_login_pending(error: str | None) -> bool:
-        message = str(error or "")
-        return any(
-            marker in message
-            for marker in (
-                "SSO 尚未完成",
-                "未找到 xiaomimimo.com Cookie",
-                "等待 MiMo 更新登录状态",
-            )
-        )
-
-    def _on_playwright_cookie_done(self, cookie, error, interactive: bool):
-        worker = self._playwright_worker
-        self._playwright_worker = None
-        if worker is not None:
-            worker.wait()
-            worker.deleteLater()
-        if self._exit_requested:
-            return
-
-        if cookie:
-            self.cfg["cookie"] = cookie
-            if interactive:
-                self._playwright_recovery_attempted = False
-            save_config(self.cfg)
-            self._mimo_error = ""
-            self._set_router_status("Cookie 续期成功", ok=True, clear_after=5000)
-            self._tray_icon.showMessage(
-                "Playwright 续期",
-                "Cookie 已更新，正在刷新用量",
-                QSystemTrayIcon.MessageIcon.Information,
-                3000,
-            )
-            self._do_fetch()
-            return
-
-        message = error or "无法刷新登录状态；如需登录或验证码验证，请从菜单手动续期。"
-        first_line = message.splitlines()[0][:80]
-
-        # 结果到达时会话已结束，不能继续提示用户在已关闭的窗口里等待。
-        if self._is_playwright_login_pending(message):
-            status = "续期已结束，MiMo 登录未完成"
-            self._set_router_status(status, ok=False, clear_after=12000)
-            self._tray_icon.showMessage(
-                "Playwright 续期",
-                status + "。登录窗口已关闭，请从菜单重新打开「Playwright 续期」并在独立 Chromium 中登录；本次未更新 Cookie。",
-                QSystemTrayIcon.MessageIcon.Warning,
-                6000,
-            )
-            self.update()
-            return
-
-        cookie_ok = self._current_cookie_still_works()
-
-        # Playwright 独立会话没登录 ≠ 配置里的 Cookie 失效。
-        # 后者仍可用时，手动和自动续期都只给状态/托盘提示，不弹阻塞对话框。
-        if cookie_ok:
-            status = "Playwright 未登录，当前 Cookie 仍可用"
-            self._set_router_status(status, ok=True, clear_after=10000)
-            self._tray_icon.showMessage(
-                "Playwright 续期",
-                status + "。如需自动续期，请在新打开的独立 Chromium 窗口中完成登录；内置浏览器登录不会自动共享。",
-                QSystemTrayIcon.MessageIcon.Information,
-                6000,
-            )
-            self.update()
-            return
-
-        # 先把状态画在悬浮窗上，并且在对话框关闭前不清除
-        #（否则用户看弹窗超过 clear_after 时，关掉后悬浮窗已经没字了）。
-        self._set_router_status(first_line, ok=False)
-        self._tray_icon.showMessage(
-            "Playwright 续期失败",
-            message.splitlines()[0][:120],
-            QSystemTrayIcon.MessageIcon.Warning,
-            6000,
-        )
-        box = QMessageBox(
-            QMessageBox.Icon.Warning,
-            "Playwright 续期失败",
-            message,
-            QMessageBox.StandardButton.Ok,
-            self,
-        )
-        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        box.exec()
-        self._set_router_status(first_line, ok=False, clear_after=12000)
-        self.update()
-
-    # ── Fetch ───────────────────────────────────────────────────
     def _do_fetch(self):
         if self._exit_requested:
             return
         self._last_update = datetime.now().strftime("%H:%M:%S")
         self.update()
-        display_mode = self.cfg.get("display_mode", "mimo")
+        display_mode = self.cfg.get("display_mode", MIMO_MODE)
+        self._do_fetch_mimo()
+        if display_mode in (THIRD_PARTY_MODE, OVERVIEW_MODE):
+            self._do_fetch_third_party()
         if display_mode == OVERVIEW_MODE:
-            self._do_fetch_mimo()
-            self._do_fetch_third_party()
             self._do_fetch_supergpt_balance()
-        elif display_mode == THIRD_PARTY_MODE:
-            self._do_fetch_third_party()
-        else:
-            self._do_fetch_mimo()
         self._do_fetch_gpt()
 
+    def _sync_mimo_baseline_source(self, api_key, region):
+        source = _mimo_source_id(api_key, region)
+        baseline = self.cfg.get("mimo_quota_baseline")
+        saved_source = baseline.get("source") if isinstance(baseline, dict) else None
+        configured = region in api_client.MIMO_REGIONS and api_key.startswith("tp-") and len(api_key) > 3
+        if configured and saved_source and saved_source != source:
+            del self.cfg["mimo_quota_baseline"]
+            save_config(self.cfg)
+        return source
+
     def _do_fetch_mimo(self):
-        """Dispatch MiMo plan/balance fetch."""
         if self._exit_requested:
             return
-        if hasattr(self, "_worker") and self._worker.isRunning():
-            return
-
-        cookie = self.cfg.get("cookie", "")
-        if not cookie:
-            self._mimo_error = "请先在设置中填入 Cookie"
+        api_key = os.environ.get("MIMO_API_KEY", "").strip()
+        region = self.cfg.get("mimo_region", "cn")
+        source = self._sync_mimo_baseline_source(api_key, region)
+        if source != self._mimo_source:
+            self._mimo_source = source
+            self._quota = None
+            self._daily_timer.stop()
+            self._mimo_checked_at = None
+            self._mimo_error = ""
             self._refresh_error_state()
             self._apply_overview_tooltip_if_needed()
+            self._write_snapshot()
             self.update()
+        if self.cfg.get("display_mode") == THIRD_PARTY_MODE and not self.cfg.get("snapshot_path"):
             return
+        if source is None:
+            self._on_fetch_done(source, {"ok": False, "error": "请设置环境变量 MIMO_API_KEY"})
+        elif self._worker is None:
+            self._worker = FetchWorker(api_key, region, source)
+            self._worker.result_ready.connect(self._on_fetch_done)
+            self._worker.finished.connect(self._finish_mimo_worker)
+            self._worker.start()
 
-        self._worker = FetchWorker(cookie)
-        self._worker.finished.connect(self._on_fetch_done)
-        self._worker.start()
+    def _finish_mimo_worker(self):
+        worker = self._worker
+        self._worker = None
+        worker.deleteLater()
+        if worker.source != self._mimo_source:
+            self._do_fetch_mimo()
 
-    def _on_fetch_done(self, bal_result: dict, usage_result: dict):
-        if self._exit_requested:
+    def _on_fetch_done(self, source, result: dict):
+        if self._exit_requested or source != self._mimo_source:
             return
-        self._mimo_error = "; ".join(
-            result.get("error") or fallback
-            for result, fallback in ((bal_result, "余额查询失败"), (usage_result, "用量查询失败"))
-            if not result["ok"]
-        )
-        if bal_result["ok"] and usage_result["ok"]:
-            self._playwright_recovery_attempted = False
-        expired = any(result.get("auth_expired") for result in (bal_result, usage_result))
-        if expired and self._mimo_error:
-            self._mimo_error += "；请右键悬浮窗 →「Playwright 续期」重新登录 MiMo"
-        if (
-            expired
-            and self.cfg.get("playwright_auto_refresh", True)
-            and not self._playwright_recovery_attempted
-        ):
-            self._playwright_recovery_attempted = True
-            self._refresh_playwright_cookie(
-                interactive=False,
-                require_cookie_change=True,
-            )
+        self._mimo_checked_at = datetime.now(timezone.utc)
+        if result["ok"]:
+            self._quota = result["data"]
+            sample_date = result.get("sample_date") or datetime.now().date().isoformat()
+            self._update_daily_baseline(source, self._quota, sample_date)
+            self._schedule_daily_timer()
+            self._mimo_error = ""
+        else:
+            self._mimo_error = result.get("error") or "额度查询失败"
+            if self._quota is not None:
+                self._mimo_error = f"数据已过期：{self._mimo_error}"
         self._refresh_error_state()
-
-        # Parse balance
-        if bal_result["ok"] and bal_result["balance"] is not None:
-            self._balance = float(bal_result["balance"])
-
-        # Parse usage / plan info
-        if usage_result["ok"] and usage_result["data"]:
-            self._parse_plan(usage_result["data"])
-            # Update daily baseline after parsing month usage
-            self._update_daily_baseline()
-
         self._last_update = datetime.now().strftime("%H:%M:%S")
         self._apply_overview_tooltip_if_needed()
         self._write_snapshot()
@@ -3140,99 +2770,59 @@ class TokenWidget(QWidget):
         if hasattr(self, '_tray_icon'):
             self._tray_icon.setToolTip(tooltip_text[:128] if len(tooltip_text) > 128 else tooltip_text)
 
-    def _parse_plan(self, data):
-        """Parse usage info from API response.
+    @property
+    def _daily_used(self):
+        baseline = self.cfg.get("mimo_quota_baseline")
+        if self._quota is not None and baseline and baseline["date"] == datetime.now().date().isoformat():
+            return baseline["last"] - baseline["first"]
+        return None
 
-        Supports two formats:
-        1. Token Plan: {"data": {"usage": {"items": [{"name": "plan_total_token", "used": X, "limit": Y}]}, "monthUsage": {...}}}
-        2. Pay-as-you-go: {"data": {"tokenUsage": {"totalToken": X}, "costUsage": {"totalCost": "0.00", "currentMonthCost": "0.00"}}}
-        """
-        try:
-            root = data.get("data", data) if isinstance(data, dict) else data
-            if not isinstance(root, dict):
-                return
+    def _schedule_daily_timer(self):
+        now = datetime.now()
+        midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        # Recheck the wall clock after sleep or a timezone change, without polling the API.
+        delay_ms = math.ceil((midnight - now).total_seconds() * 1000)
+        self._daily_timer.start(min(delay_ms, 60_000))
 
-            # Format 1: Token Plan
-            usage = root.get("usage")
-            if usage and isinstance(usage, dict) and usage.get("items"):
-                for item in usage["items"]:
-                    if item.get("name") == "plan_total_token":
-                        self._plan_used = int(item.get("used", 0))
-                        self._plan_total = int(item.get("limit", 0))
-                        break
-
-            month = root.get("monthUsage")
-            if month and isinstance(month, dict) and month.get("items"):
-                mi = month["items"][0]
-                self._month_used = int(mi.get("used", 0))
-                self._month_limit = int(mi.get("limit", 0))
-
-            # Format 2: Pay-as-you-go token usage
-            token_usage = root.get("tokenUsage")
-            if token_usage and isinstance(token_usage, dict):
-                total = token_usage.get("totalToken")
-                if total is not None:
-                    self._payg_tokens = int(total)
-                inp = token_usage.get("inputToken", 0)
-                out = token_usage.get("outputToken", 0)
-                self._payg_input = int(inp or 0)
-                self._payg_output = int(out or 0)
-
-            cost = root.get("costUsage")
-            if cost and isinstance(cost, dict):
-                self._payg_total_cost = cost.get("totalCost")
-                self._payg_month_cost = cost.get("currentMonthCost")
-
-        except Exception:
-            pass
-
-    def _update_daily_baseline(self):
-        """Update daily usage baseline and calculate today's usage.
-
-        Logic:
-        - Check if today is a new day
-        - If new day, save current month_usage as baseline
-        - Calculate today's usage = current month_usage - baseline
-        """
-        today = datetime.now().strftime("%Y-%m-%d")
-        baseline_date = self.cfg.get("daily_baseline_date", "")
-        baseline_usage = self.cfg.get("daily_baseline_usage", 0)
-
-        # Check if it's a new day or baseline is not set
-        if baseline_date != today:
-            # New day: save current month_used as baseline
-            self.cfg["daily_baseline_date"] = today
-            self.cfg["daily_baseline_usage"] = self._month_used
-            save_config(self.cfg)
-            baseline_usage = self._month_used
-
-        # Calculate today's usage
-        # Handle case where month_used might reset (new billing cycle)
-        if self._month_used >= baseline_usage:
-            self._daily_used = self._month_used - baseline_usage
-        else:
-            # Month reset (new billing cycle), reset baseline
-            self.cfg["daily_baseline_usage"] = self._month_used
-            save_config(self.cfg)
-            self._daily_used = 0
-    # ── Snapshot ─────────────────────────────────────────────────
-    def _write_snapshot(self):
-        """Write usage snapshot for claude-hud to read."""
-        snapshot_path = self.cfg.get("snapshot_path", "")
-        if not snapshot_path:
+    def _on_daily_timer(self):
+        if self._daily_used is not None:
+            self._schedule_daily_timer()
             return
+        self._apply_overview_tooltip_if_needed()
+        self._write_snapshot()
+        self.update()
 
-        snapshot_writer.write_snapshot(
-            snapshot_path=snapshot_path,
-            balance=self._balance,
-            plan_used=self._plan_used,
-            plan_total=self._plan_total,
-            month_used=self._month_used,
-            month_limit=self._month_limit,
-            daily_used=self._daily_used,
-            expiry_date=self.cfg.get("expiry_date", ""),
-            error=self._mimo_error if self._mimo_error else None,
-        )
+    def _update_daily_baseline(self, source, data, today):
+        used = data["quota"]["used_credits"]
+        period = data["period"]
+        identity = {"source": source, "date": today, "start": period["start_at"], "end": period["end_at"]}
+        previous = self.cfg.get("mimo_quota_baseline")
+        first = used
+        if isinstance(previous, dict) and all(previous.get(k) == v for k, v in identity.items()):
+            initial, last = previous.get("first"), previous.get("last")
+            if type(initial) is int and type(last) is int and 0 <= initial <= last <= used:
+                first = initial
+        current = {**identity, "first": first, "last": used}
+        if current != previous:
+            self.cfg["mimo_quota_baseline"] = current
+            save_config(self.cfg)
+        return used - first
+
+    def _write_snapshot(self):
+        snapshot_path = self.cfg.get("snapshot_path")
+        if snapshot_path:
+            data = self._quota or {}
+            quota = data.get("quota", {})
+            snapshot_writer.write_snapshot(
+                snapshot_path=snapshot_path,
+                plan_code=data.get("plan_code"),
+                plan_used=quota.get("used_credits"),
+                plan_total=quota.get("total_credits"),
+                daily_used=self._daily_used,
+                updated_at=self._mimo_checked_at,
+                expiry_date=self.cfg.get("expiry_date"),
+                error=self._mimo_error or None,
+            )
 
     # ── Actions ─────────────────────────────────────────────────
     def _open_settings(self):
@@ -3242,27 +2832,21 @@ class TokenWidget(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             if self._exit_requested:
                 return
-            self.cfg = dlg.get_config()
+            updated = dlg.get_config()
+            # A refresh can finish while the settings dialog is open.
+            if "mimo_quota_baseline" in self.cfg:
+                updated["mimo_quota_baseline"] = self.cfg["mimo_quota_baseline"]
+            self.cfg = updated
             save_config(self.cfg)
             self.setWindowOpacity(self.cfg.get("opacity", 0.85))
             self.update()
             interval_ms = self.cfg.get("refresh_interval", 300) * 1000
             self._timer.setInterval(interval_ms)
-            self._playwright_timer.stop()
-            if self.cfg.get("playwright_auto_refresh", True):
-                self._playwright_timer.start(
-                    max(3600, int(self.cfg.get("playwright_refresh_interval", 21600))) * 1000
-                )
             self._do_fetch()
 
     def _show_debug(self):
-        """Show raw API response for debugging."""
-        cookie = self.cfg.get("cookie", "")
-        if not cookie:
-            QMessageBox.information(self, "调试", "请先配置 Cookie")
-            return
-        bal = api_client.fetch_balance(cookie)
-        usage = api_client.fetch_usage(cookie)
-        usage_url = usage.get("url", "未找到")
-        text = f"=== 余额 ===\n{json.dumps(bal, indent=2, ensure_ascii=False)}\n\n=== 用量 (端点: {usage_url}) ===\n{json.dumps(usage, indent=2, ensure_ascii=False)}"
-        QMessageBox.information(self, "原始 API 数据", text[:2000])
+        if self._quota is None:
+            text = self._mimo_error or "尚无额度数据"
+        else:
+            text = json.dumps(self._quota, indent=2, ensure_ascii=False)
+        QMessageBox.information(self, "最近一次成功的 MiMo 额度响应", text)

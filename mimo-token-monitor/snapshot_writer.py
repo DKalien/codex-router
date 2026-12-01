@@ -9,11 +9,9 @@ import tempfile
 from datetime import datetime, timezone
 
 
-def _format_tokens(n) -> str | None:
-    """Format token count to human readable string."""
+def _format_credits(n: int | None) -> str | None:
     if n is None:
         return None
-    n = int(n)
     if n >= 1_000_000_000:
         return f"{n / 1_000_000_000:.1f}B"
     if n >= 1_000_000:
@@ -23,80 +21,45 @@ def _format_tokens(n) -> str | None:
     return str(n)
 
 
-def _get_plan_tier_name(total: int) -> str | None:
-    """Get plan tier name based on total tokens."""
-    tiers = [
-        (82_000_000_000, "Max"),
-        (38_000_000_000, "Pro"),
-        (11_000_000_000, "Standard"),
-        (4_100_000_000, "Lite"),
-    ]
-    for credits, name in sorted(tiers, reverse=True):
-        if total >= credits * 0.95:
-            return name
-    return None
-
-
 def write_snapshot(
     snapshot_path: str,
-    balance: float | None,
-    plan_used: int,
-    plan_total: int,
-    month_used: int,
-    month_limit: int,
-    daily_used: int = 0,
+    *,
+    plan_code: str | None,
+    plan_used: int | None,
+    plan_total: int | None,
+    daily_used: int | None,
+    updated_at: datetime | None = None,
     error: str | None = None,
-    expiry_date: str = "",
+    expiry_date: str | None = None,
 ) -> bool:
-    """
-    Write MIMO usage snapshot for claude-hud to read.
-
-    Args:
-        snapshot_path: Path to write the snapshot JSON file
-        balance: Account balance in yuan
-        plan_used: Total plan tokens used
-        plan_total: Total plan tokens limit
-        month_used: This month tokens used
-        month_limit: This month tokens limit
-        daily_used: Today's tokens used
-        expiry_date: User-entered plan expiry date
-        error: Error message if any
-
-    Returns:
-        True if successful, False otherwise
-    """
+    """Publish Token Plan credits. expires_at is the user-entered subscription expiry."""
     if not snapshot_path:
         return False
 
     try:
-        # Calculate percentage
         used_percentage = None
-        if plan_total > 0:
+        if plan_used is not None and plan_total is not None and plan_total > 0:
             used_percentage = round((plan_used / plan_total) * 100)
 
-        # Determine plan name
-        plan_name = _get_plan_tier_name(plan_total) if plan_total > 0 else None
-
-        # Build snapshot
         snapshot = {
-            "updated_at": datetime.now(timezone.utc).isoformat(),
-            "plan_name": plan_name,
+            "updated_at": (updated_at or datetime.now(timezone.utc)).isoformat(),
+            "plan_name": plan_code,
             "used_percentage": used_percentage,
-            "used_amount": _format_tokens(plan_used) if plan_used > 0 else None,
-            "total_amount": _format_tokens(plan_total) if plan_total > 0 else None,
-            "daily_used": _format_tokens(daily_used) if daily_used > 0 else None,
-            "balance": round(float(balance), 2) if balance is not None else None,
-            "balance_currency": "CNY",
+            "used_amount": _format_credits(plan_used),
+            "total_amount": _format_credits(plan_total),
+            "daily_used": _format_credits(daily_used),
+            "balance": None,
+            "balance_currency": None,
             "expires_at": str(expiry_date or "").strip() or None,
             "error": error,
         }
 
         # Ensure directory exists
         snapshot_path = os.path.expanduser(snapshot_path)
-        os.makedirs(os.path.dirname(snapshot_path), exist_ok=True)
+        dir_name = os.path.dirname(snapshot_path) or os.curdir
+        os.makedirs(dir_name, exist_ok=True)
 
         # Atomic write (write to temp file, then rename)
-        dir_name = os.path.dirname(snapshot_path)
         base_name = os.path.basename(snapshot_path)
 
         fd, tmp_path = tempfile.mkstemp(

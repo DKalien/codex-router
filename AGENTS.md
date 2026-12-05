@@ -16,11 +16,9 @@
 ## 目录结构
 
 - `src/router.mjs` — 完整请求路径（官方请求透传、全局 GPT 路由，以及注入各服务商
-  凭据后的旧命名空间直接转发）；`/pi/v1` 命名空间接入 Pi，官方上游指向 OpenAI
-  Responses API，路由状态与 Codex 独立
-- `src/gpt-route.mjs` — 读写主代理、子代理和 Pi 各自的原生 GPT 路由状态，默认均使用官方路由
-- `src/pi-config.mjs` — 合并或恢复 `~/.pi/agent/models.json` 的 `providers.openai.baseUrl`
-  （指向路由器 `/pi/v1`），不触碰 Pi 的 `auth.json`、模型目录或其他 provider
+  凭据后的旧命名空间直接转发）。
+- `src/gpt-route.mjs` — 读写 Codex 主代理全局 GPT 路由状态，默认使用官方路由。
+- `src/pi-config.mjs` — 仅供旧版 Pi 安装检查和移除受管 `providers.openai.baseUrl`。
 - `src/auto-route.mjs` — 请求触发的自动额度查询、默认 30 秒缓存和三档选择
 - `src/auto-route-state.mjs` — 带路由 revision 校验的脱敏有效档位快照；状态查询不联网
 - `src/model-registry.mjs` — 加载并验证 `config/**`；已列出模型的字段可选，但
@@ -52,13 +50,11 @@
 - 不提供模型元数据更新或静态目录生成入口，也不写入 `model_catalog_json`；官方
   目录由 Codex 自己更新。服务商密钥操作不得触发目录重建。保留旧目录状态读取和
   配置迁移兼容；WLB 的三个命名空间 slug 继续由路由器转发。
-- `route official|wlb|supergpt|auto|status` 管理或读取主代理全局 GPT 路由；`route subagent
-  official|wlb|supergpt|status` 管理独立的子代理供应商路由。缺少状态文件时均默认为
-  `official`。主代理设置从下一次非子代理的原生 GPT 请求起对所有任务共享，不绑定线程；
-  子代理设置对所有任务的已识别原生 `gpt-*` 子代理共享，不读取主代理路由状态，
-  上游错误直接返回，不触发 WLB 自动回退。识别复用子代理/父线程请求头和
-  rollout 的 `source.subagent.thread_spawn`；缺失或未写完的 rollout 不缓存负结果，
-  没有可识别证据时仍遵循主代理全局路由。显式 `wlb-relay/*` 路由保持原语义。
+- `route official|wlb|supergpt|auto|status` 管理主代理全局 GPT 路由，缺少状态文件时默认为 `official`。
+  已识别的 Codex 原生 GPT 子代理以及携带加密协作内容的原生 GPT 请求固定走官方，普通和压缩请求共用规则。
+  识别复用子代理/父线程请求头和 rollout 的 `source.subagent.thread_spawn`。缺失或未写完的 rollout 不缓存负结果。
+  显式第三方模型遇到已识别的 Codex 子代理或加密协作内容时本地拒绝。`route subagent status` 只读并报告固定官方，
+  旧子代理设置命令报错，旧 `subagent-route.json` 和供应商的 `relayAgentPayloads` 布尔开关均不参与路由。
   同一任务中途切换服务商可能带来历史上下文兼容风险。`wlb` 原样转发请求中的 `gpt-*` 模型名，不依赖旧目录注册，
   上游不支持时返回错误；仅手动 WLB 模式的主代理明确额度耗尽且尚未输出时自动保存为 `official`，默认立即
   使用原始 Codex 身份继续普通或压缩请求。手动设置和回退共用跨进程锁，
@@ -76,16 +72,9 @@
   Router，之后 `route` 热切换无需重启。SuperGPT 默认域名固定 DIRECT；自定义
   `SUPERGPT_BASE_URL` 的其他域名如需直连，应显式加入 `NO_PROXY`。
   `route status` 只读且不支持 `--json`，只有总状态命令支持 `status --json`。
-- Pi 接入：`route pi official|wlb|supergpt|status` 管理 Pi 独立的路由状态，不支持
-  auto；Pi 请求不参与子代理识别，WLB 额度耗尽回退只改写 Pi 的状态。官方上游分离：
-  Codex 命名空间去 ChatGPT Codex 后端，`/pi/v1` 去 `PI_NATIVE_BASE_URL`（默认
-  `https://api.openai.com/v1`）。非 `sk-` token（ChatGPT 订阅登录）的官方请求按 Pi
-  直连契约删除 `prompt_cache_retention`、`prompt_cache_options`、`max_output_tokens`
-  和 `temperature`；Pi 的 `configuration_update` input item 在非 `sk-` token 或第三方
-  路由下折回 `reasoning.effort`（订阅共享拒绝该 item 类型），仅官方 + `sk-` key 原样
-  保留。`pi enable`/`pi disable` 只合并或恢复 `models.json` 的
-  `providers.openai.baseUrl`，拒绝覆盖用户自有值，不写 `auth.json`、不做 OAuth、
-  不生成模型目录；写入后的 `models.json` 必须保持仅当前用户可读。
+- Pi 路由已退役。通过 caller 认证的 `/pi` 和 `/pi/*` 在本地返回 HTTP 410（`pi_route_retired`）。
+  `pi status` 与 `pi disable` 仅用于检查和恢复旧安装。恢复时只移除 `models.json` 中本 Router 的端点和留下的空对象，
+  保留用户自有端点、模型及认证。旧 `pi enable` 和 Pi 路由设置命令必须明确报错。
 - 自动模式：主代理可用 `route auto` 启用自动模式，按 **WLB → 官方 GPT → SuperGPT** 的顺序选择；
   额度恢复后，后续请求自动回到最高可用档，配置模式始终保持 `auto`。WLB 读取原始 `1d` / `7d`
   窗口，任一额度耗尽即跳过。GPT 同时监控 5 小时和周窗口：5 小时剩余 **≤10%** 或
@@ -94,9 +83,8 @@
   同一请求至多尝试三家、每家一次，只有明确额度失败且尚未输出时才继续降级，SuperGPT 为终点。
   自动模式的官方错误体限读 64 KiB；超限明确返回 502 且不继续降级，限内的原生非额度错误保留原始字节。
   查询失败时保留已有档位；首次无法可靠判断则明确报错，不凭网络、认证或普通限流错误猜测额度。
-  自动路由无法定档而返回 503 时，写入一条脱敏日志 `auto-route unavailable`（含模型、
-  是否子代理和错误链），因为该分支不经过通用错误日志，凭据和响应体不得进入日志。
-  子代理可用 `route subagent auto` 按官方 GPT → SuperGPT 自动切换，阈值与主代理一致；WLB 不进入子代理自动循环。`codex-auto-review` 特殊模型继续使用官方。
+  自动路由无法定档而返回 503 时，写入一条脱敏日志 `auto-route unavailable`（含模型和错误链），
+  因为该分支不经过通用错误日志，凭据和响应体不得进入日志。`codex-auto-review` 使用官方。
   `status --json` 使用 `gptRoute.mode=auto`、可空的 `effectiveMode` 和无凭据 `auto` 诊断。
 - `/models` 和 `/v1/models` 始终使用官方身份透传官方查询参数和完整元数据；WLB 和 SuperGPT
   路由不替换官方模型列表。
@@ -112,7 +100,7 @@
   启用、重复启用和关闭均需保持 TOML 有效。
 - 修改 GPT 路由开关后运行 `node --test test/router-fixes.mjs test/gpt-route-async.mjs`；修改配置管理、服务商
   密钥操作或状态检查后运行 `node --test test/official-catalog.mjs`。
-- 修改 `src/pi-config.mjs`、Pi 路由状态或 router 的 Pi 命名空间后，运行
+- 修改 `src/pi-config.mjs` 的旧配置恢复或 Router 的 Pi 退役响应后，运行
   `node --test test/router-fixes.mjs test/official-catalog.mjs test/gpt-route-async.mjs`。
 - 修改 `src/response-usage.mjs`、`src/sse-prefix.mjs` 或 `src/sse-events.mjs` 后，运行
   `node --test test/response-usage-hardening.mjs`。

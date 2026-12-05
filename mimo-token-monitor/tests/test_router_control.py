@@ -90,13 +90,11 @@ class TestRouterControl(unittest.TestCase):
                     "health": {"ok": True},
                     "gptRoute": {"mode": "auto", "readable": True, "ready": True,
                                  "effectiveMode": effective},
-                    "subagentRoute": {"mode": "official", "readable": True, "ready": True},
                 }
                 result = _status_result("检查", subprocess.CompletedProcess([], 0, json.dumps(payload)))
                 self.assertTrue(result.ok)
                 self.assertEqual(result.gpt_route, "auto")
                 self.assertEqual(result.gpt_effective_route, None if effective == "unknown" else effective)
-                self.assertEqual(result.subagent_route, "official")
                 self.assertEqual(result.message, "自动路由已开启")
                 payload["health"]["ok"] = False
                 result = _status_result("检查", subprocess.CompletedProcess([], 1, json.dumps(payload)))
@@ -243,11 +241,8 @@ class TestRouterControl(unittest.TestCase):
                                 "readable": True,
                                 "ready": True,
                             },
-                            "subagentRoute": {
-                                "mode": "supergpt",
-                                "readable": True,
-                                "ready": True,
-                            },
+                            "subagentRoute": "obsolete",
+                            "pi": "obsolete",
                         }
                     ).encode(),
                     b"",
@@ -263,83 +258,22 @@ class TestRouterControl(unittest.TestCase):
             self.assertTrue(result.ok)
             self.assertTrue(result.route_enabled)
             self.assertEqual(result.gpt_route, "wlb")
-            self.assertEqual(result.subagent_route, "supergpt")
             self.assertEqual(
                 calls,
                 [["node", str(root / "src" / "status.mjs"), "--json"]],
             )
 
-    def test_subagent_auto_status_and_switch_use_two_stage_scope(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_router_root(Path(tmp))
-            payload = {
-                "config": {"mode": "router", "managed": True},
-                "health": {"ok": True},
-                "gptRoute": {"mode": "official", "readable": True, "ready": True},
-                "subagentRoute": {
-                    "mode": "auto",
-                    "readable": True,
-                    "ready": True,
-                    "effectiveMode": "supergpt",
-                },
-            }
-            calls = []
-
-            def runner(command, **_kwargs):
-                calls.append(command)
-                if command[-1:] == ["--json"]:
-                    return subprocess.CompletedProcess(command, 0, json.dumps(payload).encode(), b"")
-                return subprocess.CompletedProcess(command, 0, b"", b"")
-
-            with patch("router_control.hidden_subprocess_kwargs", return_value={}):
-                status = run_router_operation("status", runner=runner, environ={ROUTER_ROOT_ENV: str(root)})
-                switched = run_router_operation(
-                    "subagent-route-auto", runner=runner, environ={ROUTER_ROOT_ENV: str(root)}
-                )
-
-            self.assertTrue(status.ok)
-            self.assertEqual(status.subagent_route, "auto")
-            self.assertEqual(status.subagent_effective_route, "supergpt")
-            self.assertTrue(switched.ok)
-            # auto 切换瞬间尚未判定有效档位，不猜测。
-            self.assertEqual(switched.subagent_route, "auto")
-            self.assertIsNone(switched.subagent_effective_route)
-            self.assertEqual(
-                calls[-1],
-                ["node", str(root / "src" / "gpt-route.mjs"), "subagent", "auto"],
-            )
-
-    def test_subagent_route_switch_uses_independent_cli_scope(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_router_root(Path(tmp))
-            precheck = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps({
-                    "config": {"mode": "router", "managed": True},
-                    "health": {"ok": True},
-                }).encode(),
-                b"",
-            )
-            calls = []
-
-            def runner(command, **_kwargs):
-                calls.append(command)
-                return precheck if len(calls) == 1 else subprocess.CompletedProcess(command, 0, b"", b"")
-
-            with patch("router_control.hidden_subprocess_kwargs", return_value={}):
-                result = run_router_operation(
-                    "subagent-route-wlb", runner=runner, environ={ROUTER_ROOT_ENV: str(root)}
-                )
-
-            self.assertTrue(result.ok)
-            self.assertEqual(result.subagent_route, "wlb")
-            # 手动模式有效路由即目标路由，操作完成瞬间即可判定。
-            self.assertEqual(result.subagent_effective_route, "wlb")
-            self.assertIsNone(result.gpt_route)
-            self.assertEqual(
-                calls[1], ["node", str(root / "src" / "gpt-route.mjs"), "subagent", "wlb"]
-            )
+    def test_retired_subagent_route_never_runs_a_router_command(self):
+        runner = Mock()
+        with patch("router_control.resolve_router_root") as resolve:
+            for mode in ("official", "wlb", "supergpt", "auto", "status"):
+                with self.subTest(mode=mode):
+                    result = run_router_operation(f"subagent-route-{mode}", runner=runner, environ={})
+                    self.assertFalse(result.ok)
+                    self.assertIn("已退役", result.message)
+                    self.assertIn("官方", result.detail)
+        resolve.assert_not_called()
+        runner.assert_not_called()
 
     def test_status_exit_one_keeps_native_official_route(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -563,81 +497,17 @@ class TestRouterControl(unittest.TestCase):
             self.assertIsNone(result.route_enabled)
             self.assertIsNone(result.gpt_route)
 
-    def test_pi_route_switch_uses_independent_cli_scope(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_router_root(Path(tmp))
-            precheck = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps({
-                    "config": {"mode": "router", "managed": True},
-                    "health": {"ok": True},
-                }).encode(),
-                b"",
-            )
-            calls = []
-
-            def runner(command, **_kwargs):
-                calls.append(command)
-                return precheck if len(calls) == 1 else subprocess.CompletedProcess(command, 0, b"", b"")
-
-            with patch("router_control.hidden_subprocess_kwargs", return_value={}):
-                result = run_router_operation(
-                    "pi-route-wlb", runner=runner, environ={ROUTER_ROOT_ENV: str(root)}
-                )
-
-            self.assertTrue(result.ok)
-            self.assertEqual(result.pi_route, "wlb")
-            self.assertIsNone(result.gpt_route)
-            self.assertIsNone(result.subagent_route)
-            self.assertTrue(result.route_enabled)
-            self.assertEqual(
-                calls[1], ["node", str(root / "src" / "gpt-route.mjs"), "pi", "wlb"]
-            )
-
-    def test_pi_status_requires_readable_ready_and_healthy(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_router_root(Path(tmp))
-            for healthy, readable, ready in ((True, True, True), (False, True, True),
-                                            (True, False, True), (True, True, False)):
-                with self.subTest(healthy=healthy, readable=readable, ready=ready):
-                    payload = {
-                        "config": {"mode": "router", "managed": True},
-                        "health": {"ok": healthy},
-                        "gptRoute": {"mode": "official", "readable": True, "ready": True},
-                        "pi": {"route": {"mode": "wlb", "readable": readable, "ready": ready}},
-                    }
-                    runner = Mock(return_value=subprocess.CompletedProcess(
-                        [], 0 if healthy and readable and ready else 1,
-                        json.dumps(payload).encode(), b"",
-                    ))
-                    result = run_router_operation(
-                        "status", runner=runner, environ={ROUTER_ROOT_ENV: str(root)}
-                    )
-                    self.assertTrue(result.ok)
-                    self.assertEqual(result.pi_route,
-                                     "wlb" if healthy and readable and ready else None)
-
-    def test_pi_status_missing_or_unknown_section_stays_unchecked(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = make_router_root(Path(tmp))
-            for pi_section in (None, {}, {"route": {"mode": "auto", "readable": True, "ready": True}}):
-                with self.subTest(pi_section=pi_section):
-                    payload = {
-                        "config": {"mode": "router", "managed": True},
-                        "health": {"ok": True},
-                        "gptRoute": {"mode": "official", "readable": True, "ready": True},
-                    }
-                    if pi_section is not None:
-                        payload["pi"] = pi_section
-                    runner = Mock(return_value=subprocess.CompletedProcess(
-                        [], 0, json.dumps(payload).encode(), b"",
-                    ))
-                    result = run_router_operation(
-                        "status", runner=runner, environ={ROUTER_ROOT_ENV: str(root)}
-                    )
-                    self.assertTrue(result.ok)
-                    self.assertIsNone(result.pi_route)
+    def test_retired_pi_route_never_runs_a_router_command(self):
+        runner = Mock()
+        with patch("router_control.resolve_router_root") as resolve:
+            for mode in ("official", "wlb", "supergpt", "status"):
+                with self.subTest(mode=mode):
+                    result = run_router_operation(f"pi-route-{mode}", runner=runner, environ={})
+                    self.assertFalse(result.ok)
+                    self.assertIn("已退役", result.message)
+                    self.assertIn("Pi", result.detail)
+        resolve.assert_not_called()
+        runner.assert_not_called()
 
 
 if __name__ == "__main__":

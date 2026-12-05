@@ -172,21 +172,7 @@ class TestExitRuntime(unittest.TestCase):
             self.assertIsNotNone(router_menu)
             self.assertEqual(
                 [action.text() for action in router_menu.actions() if not action.isSeparator()],
-                ["自动（WLB → GPT → SuperGPT）", "切换到 WLB", "切换到 SuperGPT", "切换到 GPT", "子代理供应商", "Pi 路由", "开启路由", "关闭路由", "重启路由器", "检查并更新代码…"],
-            )
-            subagent_menu = next(
-                action.menu() for action in router_menu.actions() if action.text() == "子代理供应商"
-            )
-            self.assertEqual(
-                [action.text() for action in subagent_menu.actions()],
-                ["自动（GPT → SuperGPT）", "切换子代理到 WLB", "切换子代理到 SuperGPT", "切换子代理到 GPT"],
-            )
-            pi_menu = next(
-                action.menu() for action in router_menu.actions() if action.text() == "Pi 路由"
-            )
-            self.assertEqual(
-                [action.text() for action in pi_menu.actions()],
-                ["切换 Pi 到 WLB", "切换 Pi 到 SuperGPT", "切换 Pi 到 GPT"],
+                ["自动（WLB → GPT → SuperGPT）", "切换到 WLB", "切换到 SuperGPT", "切换到 GPT", "开启路由", "关闭路由", "重启路由器", "检查并更新代码…"],
             )
 
     def test_tray_menu_about_to_show_resets_stale_contents_margins(self):
@@ -348,60 +334,17 @@ class TestExitRuntime(unittest.TestCase):
                 widget._on_router_operation_done(RouterResult(True, "自动路由已启用", gpt_route="auto"))
             self.assertTrue(widget._gpt_route_actions["auto"].isChecked())
             self.assertIsNone(widget._effective_gpt_route)
-            self.assertIn("auto", widget._subagent_route_actions)
             for effective in ("wlb", "official", "supergpt", None):
                 widget._on_router_status_done(RouterResult(
                     True, "自动路由已开启", route_enabled=True, gpt_route="auto",
-                    subagent_route="official", gpt_effective_route=effective,
+                    gpt_effective_route=effective,
                 ))
                 self.assertEqual(widget._effective_gpt_route, effective)
                 self.assertTrue(widget._gpt_route_actions["auto"].isChecked())
-                self.assertTrue(widget._subagent_route_actions["official"].isChecked())
                 self.assertEqual(sum(action.isChecked() for action in widget._gpt_route_actions.values()), 1)
             widget._on_router_operation_done(RouterResult(False, "切换失败"))
             self.assertIsNone(widget._effective_gpt_route)
             self.assertFalse(any(action.isChecked() for action in widget._gpt_route_actions.values()))
-
-    def test_subagent_route_switch_actions_and_confirmed_selection(self):
-        with managed_widget({"position": [100, 100]}) as widget:
-            widget._tray_icon.showMessage = Mock()
-            widget._set_subagent_route("official")
-            self.assertTrue(widget._subagent_route_actions["official"].isChecked())
-            with patch.object(widget, "_start_router_operation") as start:
-                widget._subagent_route_actions["wlb"].trigger()
-                start.assert_called_once_with("subagent-route-wlb")
-                start.reset_mock()
-                widget._subagent_route_actions["auto"].trigger()
-                start.assert_called_once_with("subagent-route-auto")
-
-            widget._router_worker = Mock()
-            widget._on_router_operation_done(
-                RouterResult(
-                    True,
-                    "子代理供应商已切换到 WLB",
-                    route_enabled=True,
-                    subagent_route="wlb",
-                )
-            )
-            self.assertEqual(widget._subagent_route, "wlb")
-            self.assertTrue(widget._subagent_route_actions["wlb"].isChecked())
-            self.assertFalse(widget._subagent_route_actions["official"].isChecked())
-
-            widget._router_worker = Mock()
-            widget._on_router_status_done(RouterResult(
-                True,
-                "子代理自动路由已开启",
-                route_enabled=True,
-                subagent_route="auto",
-                subagent_effective_route="supergpt",
-            ))
-            self.assertEqual(widget._effective_subagent_route, "supergpt")
-            self.assertTrue(widget._subagent_route_actions["auto"].isChecked())
-
-            widget._router_worker = Mock()
-            widget._on_router_operation_done(RouterResult(False, "切换失败"))
-            self.assertIsNone(widget._subagent_route)
-            self.assertFalse(any(action.isChecked() for action in widget._subagent_route_actions.values()))
 
     def test_router_status_updates_tray_menu(self):
         with managed_widget({"position": [100, 100]}) as widget:

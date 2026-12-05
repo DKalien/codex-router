@@ -14,6 +14,12 @@ from process_utils import hidden_subprocess_kwargs
 
 
 ROUTER_ROOT_ENV = "MIMO_TOKEN_MONITOR_ROUTER_ROOT"
+GPT_ROUTE_MODES = {
+    "route-wlb": "wlb",
+    "route-official": "official",
+    "route-supergpt": "supergpt",
+    "route-auto": "auto",
+}
 
 
 @dataclass(frozen=True)
@@ -23,10 +29,7 @@ class RouterResult:
     detail: str = ""
     route_enabled: bool | None = None
     gpt_route: str | None = None
-    subagent_route: str | None = None
     gpt_effective_route: str | None = None
-    subagent_effective_route: str | None = None
-    pi_route: str | None = None
 
 
 def resolve_router_root(environ: Mapping[str, str] | None = None) -> Path:
@@ -66,21 +69,10 @@ def _commands(operation: str, root: Path) -> list[list[str]]:
     script = str(root / "codex-router.ps1")
     if operation == "status":
         return [[node, status, "--json"]]
-    if operation in {
-        "route-wlb", "route-official", "route-supergpt", "route-auto",
-        "subagent-route-wlb", "subagent-route-official", "subagent-route-supergpt",
-        "subagent-route-auto",
-        "pi-route-wlb", "pi-route-official", "pi-route-supergpt",
-    }:
-        scope = (
-            ["subagent"] if operation.startswith("subagent-")
-            else ["pi"] if operation.startswith("pi-route-")
-            else []
-        )
-        mode = operation.removeprefix("subagent-").removeprefix("pi-route-").removeprefix("route-")
+    if operation in GPT_ROUTE_MODES:
         return [
             [node, status, "--json"],
-            [node, gpt_route, *scope, mode],
+            [node, gpt_route, GPT_ROUTE_MODES[operation]],
         ]
     if operation == "restart":
         return [[node, service, "restart"]]
@@ -136,15 +128,6 @@ def _status_result(label: str, result: subprocess.CompletedProcess) -> RouterRes
     gpt_route = payload.get("gptRoute")
     if not all(isinstance(value, dict) for value in (config, health, gpt_route)):
         return RouterResult(False, f"{label}失败", "路由器返回了无效状态")
-    subagent_route = payload.get("subagentRoute")
-    if subagent_route is not None and not isinstance(subagent_route, dict):
-        return RouterResult(False, f"{label}失败", "路由器返回了无效状态")
-    pi_section = payload.get("pi")
-    if pi_section is not None and not isinstance(pi_section, dict):
-        return RouterResult(False, f"{label}失败", "路由器返回了无效状态")
-    pi_route = pi_section.get("route") if isinstance(pi_section, dict) else None
-    if pi_route is not None and not isinstance(pi_route, dict):
-        return RouterResult(False, f"{label}失败", "路由器返回了无效状态")
 
     mode = config.get("mode")
     managed = config.get("managed") is True
@@ -152,12 +135,8 @@ def _status_result(label: str, result: subprocess.CompletedProcess) -> RouterRes
         True if mode == "router" and managed else False if mode == "native" else None
     )
     actual_route = None
-    actual_subagent_route = None
-    actual_pi_route = None
     if mode == "native":
         actual_route = "official"
-        actual_subagent_route = "official"
-        actual_pi_route = "official"
     elif (
         mode == "router"
         and managed
@@ -167,29 +146,11 @@ def _status_result(label: str, result: subprocess.CompletedProcess) -> RouterRes
         and gpt_route.get("ready") is True
     ):
         actual_route = gpt_route["mode"]
-        if (
-            isinstance(subagent_route, dict)
-            and subagent_route.get("mode") in {"official", "wlb", "supergpt", "auto"}
-            and subagent_route.get("readable") is True
-            and subagent_route.get("ready") is True
-        ):
-            actual_subagent_route = subagent_route["mode"]
-        if (
-            isinstance(pi_route, dict)
-            and pi_route.get("mode") in {"official", "wlb", "supergpt"}
-            and pi_route.get("readable") is True
-            and pi_route.get("ready") is True
-        ):
-            actual_pi_route = pi_route["mode"]
 
     effective_route = actual_route
     if actual_route == "auto":
         candidate = gpt_route.get("effectiveMode")
         effective_route = candidate if candidate in {"official", "wlb", "supergpt"} else None
-    subagent_effective_route = actual_subagent_route
-    if actual_subagent_route == "auto":
-        candidate = subagent_route.get("effectiveMode") if isinstance(subagent_route, dict) else None
-        subagent_effective_route = candidate if candidate in {"official", "supergpt"} else None
 
     if mode == "native":
         message = "官方直连"
@@ -206,10 +167,7 @@ def _status_result(label: str, result: subprocess.CompletedProcess) -> RouterRes
         detail,
         route_enabled=route_enabled,
         gpt_route=actual_route,
-        subagent_route=actual_subagent_route,
         gpt_effective_route=effective_route,
-        subagent_effective_route=subagent_effective_route,
-        pi_route=actual_pi_route,
     )
 
 
@@ -241,6 +199,10 @@ def run_router_operation(
     environ: Mapping[str, str] | None = None,
     timeout_seconds: float = 360,
 ) -> RouterResult:
+    if operation.startswith("subagent-route-"):
+        return RouterResult(False, "子代理供应商切换已退役", "已识别的 Codex 原生 GPT 子代理固定使用官方路由")
+    if operation.startswith("pi-route-"):
+        return RouterResult(False, "Pi 路由已退役", "请在 Pi 中管理供应商")
     labels = {
         "status": "检查路由状态",
         "enable": "开启路由",
@@ -250,13 +212,6 @@ def run_router_operation(
         "route-official": "切换 GPT 路由",
         "route-supergpt": "切换 GPT 路由",
         "route-auto": "启用 GPT 自动路由",
-        "subagent-route-wlb": "切换子代理供应商",
-        "subagent-route-official": "切换子代理供应商",
-        "subagent-route-supergpt": "切换子代理供应商",
-        "subagent-route-auto": "启用子代理自动路由",
-        "pi-route-wlb": "切换 Pi 路由",
-        "pi-route-official": "切换 Pi 路由",
-        "pi-route-supergpt": "切换 Pi 路由",
     }
     label = labels.get(operation, "路由操作")
     try:
@@ -266,12 +221,6 @@ def run_router_operation(
         return RouterResult(False, f"{label}失败", str(exc))
 
     child_env = None if environ is None else dict(environ)
-    route_operations = {
-        "route-wlb", "route-official", "route-supergpt", "route-auto",
-        "subagent-route-wlb", "subagent-route-official", "subagent-route-supergpt",
-        "subagent-route-auto",
-        "pi-route-wlb", "pi-route-official", "pi-route-supergpt",
-    }
     for index, command in enumerate(commands):
         try:
             result = runner(
@@ -291,11 +240,11 @@ def run_router_operation(
             return RouterResult(False, f"{label}失败", str(exc))
         if result.returncode != 0:
             accepts_not_ready = operation == "status" or (
-                operation in route_operations and index == 0
+                operation in GPT_ROUTE_MODES and index == 0
             )
             if not (accepts_not_ready and result.returncode == 1):
                 return RouterResult(False, f"{label}失败", _failure_detail(result))
-        if operation in route_operations and index == 0:
+        if operation in GPT_ROUTE_MODES and index == 0:
             failure = _route_precheck(label, result)
             if failure is not None:
                 return failure
@@ -311,54 +260,12 @@ def run_router_operation(
         "route-official": "GPT 路由已切换到官方",
         "route-supergpt": "GPT 路由已切换到 SuperGPT",
         "route-auto": "GPT 自动路由已启用",
-        "subagent-route-wlb": "子代理供应商已切换到 WLB",
-        "subagent-route-official": "子代理供应商已切换到官方",
-        "subagent-route-supergpt": "子代理供应商已切换到 SuperGPT",
-        "subagent-route-auto": "子代理自动路由已启用",
-        "pi-route-wlb": "Pi 路由已切换到 WLB",
-        "pi-route-official": "Pi 路由已切换到官方",
-        "pi-route-supergpt": "Pi 路由已切换到 SuperGPT",
     }
-    target_route = {
-        "route-wlb": "wlb",
-        "route-official": "official",
-        "route-supergpt": "supergpt",
-        "route-auto": "auto",
-    }.get(operation)
-    target_subagent_route = {
-        "subagent-route-wlb": "wlb",
-        "subagent-route-official": "official",
-        "subagent-route-supergpt": "supergpt",
-        "subagent-route-auto": "auto",
-    }.get(operation)
-    target_pi_route = {
-        "pi-route-wlb": "wlb",
-        "pi-route-official": "official",
-        "pi-route-supergpt": "supergpt",
-    }.get(operation)
     return RouterResult(
         True,
         messages[operation],
-        route_enabled={
-            "enable": True,
-            "disable": False,
-            "route-wlb": True,
-            "route-official": True,
-            "route-supergpt": True,
-            "route-auto": True,
-            "subagent-route-wlb": True,
-            "subagent-route-official": True,
-            "subagent-route-supergpt": True,
-            "subagent-route-auto": True,
-            "pi-route-wlb": True,
-            "pi-route-official": True,
-            "pi-route-supergpt": True,
-        }.get(operation),
-        gpt_route=target_route,
-        subagent_route=target_subagent_route,
-        # 与 _status_result 语义一致：手动模式有效路由即目标路由；auto 切换瞬间尚未判定，不猜测。
-        subagent_effective_route=(
-            target_subagent_route if target_subagent_route != "auto" else None
+        route_enabled=(
+            True if operation in GPT_ROUTE_MODES else {"enable": True, "disable": False}.get(operation)
         ),
-        pi_route=target_pi_route,
+        gpt_route=GPT_ROUTE_MODES.get(operation),
     )

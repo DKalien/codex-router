@@ -14,9 +14,8 @@ Commands:
   ./bin/model-router codex provider-key wlb-relay set
   ./bin/model-router codex provider-key supergpt-relay set
   ./bin/model-router codex route official|wlb|supergpt|auto|status
-  ./bin/model-router codex route subagent official|wlb|supergpt|status
-  ./bin/model-router codex route pi official|wlb|supergpt|status
-  ./bin/model-router codex pi enable|disable|status
+  ./bin/model-router codex route subagent status
+  ./bin/model-router codex pi disable  # restore legacy Pi configuration
 EOF
 }
 

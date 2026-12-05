@@ -3,7 +3,7 @@
 Codex Router Lite 只包含一个本地 Node 路由器。Codex 继续使用内置的 `openai`
 服务商，但由路由器管理的 `openai_base_url` 指向本地路由器。默认安装不写入
 `model_catalog_json`，因此 Codex 继续使用并自行更新官方模型目录。路由器根据请求
-中的模型 slug、子代理元数据以及主代理/子代理各自的 GPT 路由设置选择官方处理或第三方路由处理。
+中的模型 slug、子代理元数据、加密协作内容及主代理路由设置选择上游。
 
 ## 请求流程
 
@@ -16,16 +16,18 @@ sequenceDiagram
   participant S as SuperGPT
 
   C->>R: 携带 caller URL 的 Responses 请求
-  alt 已识别的原生 GPT 子代理 + subagent official 或 GPT 主代理 + route official
+  alt 已识别的子代理显式指定第三方模型，或第三方模型请求携带加密协作内容
+    Note over R: 本地拒绝，不访问上游
+  else 已识别的原生 GPT 子代理、含加密协作内容的原生 GPT 请求或主代理选择官方
     R->>N: 白名单 Codex 请求头和原生模型
     N-->>R: Responses 响应或数据流
-  else 已识别的原生 GPT 子代理 + subagent wlb 或 GPT 主代理 + route wlb
+  else GPT 主代理 + route wlb
     R->>W: 同名 GPT 模型和 WLB 密钥
     W-->>R: Responses 响应或数据流
-  else 已识别的原生 GPT 子代理 + subagent supergpt 或 GPT 主代理 + route supergpt
+  else GPT 主代理 + route supergpt
     R->>S: /v1/responses、同名 GPT 模型和 SuperGPT 密钥
     S-->>R: Responses 响应或数据流
-  else wlb-relay/*（旧命名空间）
+  else wlb-relay/*（旧命名空间，不含加密协作内容）
     R->>W: /responses、上游 GPT 模型和 WLB 密钥
     W-->>R: Responses 响应或数据流
   end
@@ -116,10 +118,12 @@ WLB 的三个命名空间 slug 保留给已有目录或直接请求；原生 GPT
 
 ## 路由和凭据
 
-`src/gpt-route.mjs` 分别将主代理选择写入 `gpt-route.json`、子代理选择写入
-`subagent-route.json`；主代理支持 `official`、`wlb`、`supergpt`、`auto`，
-子代理支持前三种手动模式和 `auto`（GPT → SuperGPT）。文件不存在时默认使用
-`official`。两个开关各自对所有任务共享，从下一次对应角色的原生 GPT 请求起生效。使用
+Router 在验证 caller 后，对旧 `/pi` 与其子路径直接返回 HTTP 410（`pi_route_retired`）。
+旧安装的用户可用 `pi status` 检查本地端点，用 `pi disable` 恢复 Pi 自己的配置，再于下次正常启动 Pi 时加载。
+这两个迁移命令独立于 Codex 的主代理和子代理路由。
+
+`src/gpt-route.mjs` 将主代理选择写入 `gpt-route.json`。主代理支持 `official`、`wlb`、
+`supergpt` 和 `auto`，文件不存在时默认使用 `official`。设置对所有任务共享，从下一次普通主代理请求起生效。使用
 `wlb` 或 `supergpt` 时，`src/router.mjs` 将请求中的 `gpt-*` 模型名原样发送给对应
 服务商，不依赖旧静态模型名单；SuperGPT 不新增旧命名空间模型条目。官方新增模型
 无需修改 Router，模型可用性取决于上游及 API key 分组；上游不支持时返回其错误。在手动模式下，只有主代理的
@@ -139,9 +143,9 @@ version 1，并在每次写入时生成新 revision，兼容没有 revision 的�
 默认 0。客户端取消会终止等待；路由器关闭后不会再向官方重发。这个等待发生在
 路由器内，不修改 Codex 客户端的重连间隔；更新源码后需重启服务。正在执行的任务中途切换服务商可能带来
 历史上下文兼容风险。SuperGPT 错误直接返回，不使用 WLB 专属回退或修改路由状态。
-首次新增服务商配置需重启 Router，之后主代理的 `route official|wlb|supergpt|auto` 和子代理的
-`route subagent official|wlb|supergpt|auto` 热切换无需重启。`route status` 与 `route subagent status`
-只读；`--json` 仅由总状态命令支持。
+首次新增服务商配置需重启 Router，之后主代理的 `route official|wlb|supergpt|auto` 可热切换。
+`route status` 与 `route subagent status` 只读，`--json` 仅由总状态命令支持。
+旧子代理设置命令返回退役错误。`status --json` 的 `subagentRoute` 报告 `mode`、`effectiveMode` 均为 `official`，且 `retired` 为 `true`。
 
 主代理可用 `route auto` 启用自动模式，按 **WLB → 官方 GPT → SuperGPT** 的顺序选择；
 额度恢复后，后续请求自动回到最高可用档，配置模式始终保持 `auto`。WLB 读取原始 `1d` / `7d`
@@ -150,27 +154,24 @@ version 1，并在每次写入时生成新 revision，兼容没有 revision 的�
 Node Router 在请求到来时刷新额度，默认缓存 30 秒；没有整机常驻定时器，悬浮窗也不参与额度决策。
 同一请求至多尝试三家、每家一次，只有明确额度失败且尚未输出时才继续降级，SuperGPT 为终点。
 查询失败时保留已有档位；首次无法可靠判断则明确报错，不凭网络、认证或普通限流错误猜测额度。
-无法定档而返回 503 时，路由器写入一条脱敏的 `auto-route unavailable` 日志（模型、
-是否子代理和错误链），因为该分支不经过通用错误日志。
-子代理 auto 按官方 GPT → SuperGPT 自动切换，阈值与主代理一致；WLB 不进入子代理自动循环。`codex-auto-review` 特殊模型继续使用官方。
+无法定档而返回 503 时，路由器记录脱敏的 `auto-route unavailable` 日志，包含模型和错误链。
+`codex-auto-review` 模型使用官方后端。
 
 `status --json` 在自动模式返回 `gptRoute.mode="auto"`、`effectiveMode` 和脱敏的
 `auto` 诊断；首次请求前有效档位可能为 `null`。状态查询只读，不主动触发额度刷新。
 
-对于原生 `gpt-*`，已识别的子代理使用独立的子代理供应商路由，默认官方：复用 `x-openai-subagent`（忽略明确
-的 `false`/`0`）、有效的 `x-codex-parent-thread-id` 或线程 rollout 中的
-`source.subagent.thread_spawn`。首次请求时 rollout 缺失或首行未写完不会缓存负结果，
-后续请求会重新识别；没有可识别证据时仍按主代理请求遵循全局路由。子代理请求
-不读取主代理状态文件，任一状态文件损坏只阻断对应角色的原生 GPT 请求。子代理选择
-第三方时也需启用该服务商并配置凭据；上游错误直接返回。此规则同时覆盖
+已识别的原生 `gpt-*` 子代理固定走官方。识别依据为 `x-openai-subagent`（忽略明确的
+`false`/`0`）、有效的 `x-codex-parent-thread-id` 或线程 rollout 中的 `source.subagent.thread_spawn`。
+rollout 缺失或首行未写完时，后续请求会重新识别。原生 GPT 请求携带加密协作内容时也只走官方，
+即使主代理选择了第三方或自动路由。旧 `subagent-route.json` 可保留，Router 会忽略它。
+显式第三方模型遇到已识别的 Codex 子代理或加密协作内容时，Router 在本地拒绝请求。这些规则同时覆盖
 `/responses`、`/responses/compact` 和 `/responses` 内以 `compaction_trigger` 触发的
 压缩 v2；没有独立的 `/responses/compact/v2` 端点。主代理 WLB 额度耗尽转官方同样覆盖
 这三种请求，并从原始请求重建官方请求体，保留原端点、模型、工具及官方身份，复用
-原生历史清理；WLB 密钥不会带到官方。官方返回错误时直接透传，不循环切换。显式 `wlb-relay/*`
-命名空间路由保持原语义。
+原生历史清理；WLB 密钥不会带到官方。官方返回错误时直接透传，不循环切换。
 
 官方路由使用白名单 Codex 请求头并保留客户端 `Authorization`，将请求转发给原生
-Codex 后端；主代理或子代理选择 `wlb` 或 `supergpt` 时注入对应密钥并使用同名 GPT 模型。独立的 `/alpha/search` 搜索
+Codex 后端。普通主代理选择 `wlb` 或 `supergpt` 时注入对应密钥并使用同名 GPT 模型。独立的 `/alpha/search` 搜索
 请求和图片请求也只会转发给原生后端，并且必须
 携带非空的 `Authorization`，否则本地直接返回 `401`，不访问上游。原生 SSE
 已经观察到 `response.completed` 后，即使客户端紧接着关闭连接，也按 upstream status
@@ -185,7 +186,7 @@ Codex 后端；主代理或子代理选择 `wlb` 或 `supergpt` 时注入对应�
 `POST <provider base URL>/responses`。Codex 的账户和安装凭据不会发送给第三方
 服务商。请求查询参数与安全白名单内的协议头会保留。供应商兼容由片段中的
 `compatibility` 逐项开启；WLB / SuperGPT 显式保留已有的孤立结果折算、metadata 删除、
-协作转接、流式摘要压缩和错误翻译。完整转换清单及配置迁移见
+流式摘要压缩和错误翻译。完整转换清单及配置迁移见
 [请求与响应转换审计](ROUTER-TRANSPARENCY.md)。`/responses/compact` 在开启
 `summarizeCompaction` 时生成由路由器管理的续接摘要，摘要始终使用 `stream=true`。
 摘要响应含 error、明确的非 completed 状态或空白
@@ -217,13 +218,7 @@ SSE。字段名可跨 chunk，开头允许 UTF-8 BOM、注释和空行；探测�
 开启 `compatibility.estimateZeroInputTokens` 才会把估算值写回零用量响应，当前两家均未开启。
 `CODEX_ROUTER_ZERO_INPUT_ESTIMATE=0` 继续作为强制关闭开关。
 
-第三方路由仍需回放的标准原生 `agent_message` envelope 可能只含不可由本地解开的
-`encrypted_content`。路由器使用原生 Codex 后端的受控 function call 取回明文，
-最多 4 路并发并按输入索引回填。明文只放在当前路由器进程的 LRU 缓存中，逻辑 TTL
-为 24 小时，上限为 512 条或 8 MiB；不会主动持久化到模型目录、日志或凭据文件。
-仍需解密的载荷由 4 路并发避免串行，LRU 则加速同一进程内的后续续接。
-
-响应流以及错误体、压缩和协作 relay 的缓冲读取连续 300 秒没有任何数据时，
+响应流以及错误体和压缩响应的缓冲读取连续 300 秒没有任何数据时，
 路由器会取消上游读取。SSE 会收到固定的
 terminal error；尚未开始的非 SSE 响应会返回 504。该空闲时限可通过
 `CODEX_ROUTER_STREAM_IDLE_TIMEOUT_MS` 在 10 毫秒至 15 分钟之间调整，收到每个
@@ -246,8 +241,7 @@ Bearer、token、key、secret、caller capability、查询参数和控制字符�
 zstd 请求异步解压，帧头声明尺寸超出解压上限时提前返回 413；没有声明尺寸的帧仍受
 解码器输出上限约束，畸形数据返回 400。该机制属于防御性加固，不能视为已确认修复
 Windows 原生解码器崩溃。后台凭据 ACL 与服务管理的非交互 PowerShell 调用隐藏窗口。
-协作载荷 relay 和 compact 响应分别最多缓冲 4 MiB 与 32 MiB，超限会立即取消上游
-流；这些限制在数据到达时执行，不会先由 `arrayBuffer()` 无界收集。
+compact 响应最多缓冲 32 MiB。数据到达时即检查上限，超限会立即取消上游流。
 
 开启 `compatibility.orphanToolOutputs` 的第三方普通和压缩请求共用历史规范化入口：缺少有效调用 ID 的孤立工具结果无法与
 调用配对，严格的标准 Responses HTTP 上游会以 `function_call_output requires
@@ -299,16 +293,16 @@ installer 目前会拒绝 foreign state owner，应继续从原 checkout 更新�
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/router.mjs` | caller 验证、模型分发、原生搜索/图片、协作载荷 relay、直接转发、数据流和压缩摘要 |
+| `src/router.mjs` | caller 验证、模型分发、原生子代理识别、原生搜索/图片、直接转发、数据流和压缩摘要 |
 | `src/response-usage.mjs` | 从 JSON 或 SSE 响应提取 Token 用量并保持响应透传 |
 | `src/sse-prefix.mjs` | 有界识别无 `content-type` 的 SSE 并保持探测字节顺序 |
 | `src/sse-events.mjs` | 有界 SSE 事件解析、多行 data、CR/LF/CRLF 和原字节还原 |
-| `src/gpt-route.mjs` | 分别读写主代理和子代理路由状态，各自加锁并原子写入；主代理支持有条件的自动回退 |
+| `src/gpt-route.mjs` | 读写主代理路由状态，加锁并原子写入 |
 | `src/auto-route.mjs` | 请求触发的额度缓存、阈值判断和三档选择 |
 | `src/auto-route-state.mjs` | 按路由 revision 保存和读取脱敏有效档位快照 |
 | `src/model-registry.mjs` | 加载并验证服务商和模型 |
 | `src/start.mjs` | 监督一个路由器子进程并提供代理环境 |
-| `src/status.mjs` | 只读汇总路由器、配置、目录模式、主代理/子代理 GPT 路由、Provider、安装和服务状态 |
+| `src/status.mjs` | 只读汇总路由器、配置、目录模式、主代理路由、固定官方的子代理状态、Provider、安装和服务状态 |
 | `src/service-windows.mjs` | 管理 Windows 计划任务，先优雅排空再强杀已验证的监督进程树，启动/重启等待健康检查 |
 | `config/wlb/`、`config/supergpt/` | 两个服务商的描述文件及已有模型片段 |
 | `test/official-catalog.mjs` | 检查官方目录状态、旧配置迁移、多代理子表去重及密钥操作不重建目录 |

@@ -753,9 +753,6 @@ class TokenWidget(QWidget):
         self._claude_profile_menu_action: QAction | None = None
         self._gpt_route: str | None = None
         self._effective_gpt_route: str | None = None
-        self._subagent_route: str | None = None
-        self._effective_subagent_route: str | None = None
-        self._pi_route: str | None = None
         self._router_poll_timer = QTimer(self)
         self._router_poll_timer.timeout.connect(self._refresh_router_state)
         self._worker: FetchWorker | None = None
@@ -1054,43 +1051,12 @@ class TokenWidget(QWidget):
         ):
             action = router_menu.addAction(title)
             action.setCheckable(True)
-            action.setToolTip("全局切换：影响后续非子代理的原生 GPT 请求；子代理供应商请使用下方菜单")
+            action.setToolTip("切换主代理供应商。已识别的 Codex 原生 GPT 子代理固定使用官方路由")
             operation = f"route-{route}"
             action.triggered.connect(
                 lambda _checked=False, operation=operation: self._start_router_operation(operation)
             )
             self._gpt_route_actions[route] = action
-        subagent_menu = router_menu.addMenu("子代理供应商")
-        self._subagent_route_actions = {}
-        for route, title in (
-            ("auto", "自动（GPT → SuperGPT）"),
-            ("wlb", "切换子代理到 WLB"),
-            ("supergpt", "切换子代理到 SuperGPT"),
-            ("official", "切换子代理到 GPT"),
-        ):
-            action = subagent_menu.addAction(title)
-            action.setCheckable(True)
-            action.setToolTip("仅影响已识别的原生 GPT 子代理；主代理路由保持不变")
-            operation = f"subagent-route-{route}"
-            action.triggered.connect(
-                lambda _checked=False, operation=operation: self._start_router_operation(operation)
-            )
-            self._subagent_route_actions[route] = action
-        pi_menu = router_menu.addMenu("Pi 路由")
-        self._pi_route_actions = {}
-        for route, title in (
-            ("wlb", "切换 Pi 到 WLB"),
-            ("supergpt", "切换 Pi 到 SuperGPT"),
-            ("official", "切换 Pi 到 GPT"),
-        ):
-            action = pi_menu.addAction(title)
-            action.setCheckable(True)
-            action.setToolTip("仅影响 Pi 的 GPT 请求；Codex 主代理与子代理路由保持不变")
-            operation = f"pi-route-{route}"
-            action.triggered.connect(
-                lambda _checked=False, operation=operation: self._start_router_operation(operation)
-            )
-            self._pi_route_actions[route] = action
         router_menu.addSeparator()
         enable_act = router_menu.addAction("开启路由")
         enable_act.triggered.connect(
@@ -1113,8 +1079,6 @@ class TokenWidget(QWidget):
         self._router_actions = [
             enable_act, disable_act, restart_act,
             *self._gpt_route_actions.values(),
-            *self._subagent_route_actions.values(),
-            *self._pi_route_actions.values(),
         ]
         tray_menu.aboutToHide.connect(
             lambda: QTimer.singleShot(0, self._refresh_router_state)
@@ -1435,22 +1399,6 @@ class TokenWidget(QWidget):
         if previous != self._effective_gpt_route:
             self.update()
 
-    def _set_subagent_route(self, route: str | None, effective_route: str | None = None):
-        previous = self._effective_subagent_route
-        self._subagent_route = route if route in {"official", "wlb", "supergpt", "auto"} else None
-        self._effective_subagent_route = (
-            effective_route if effective_route in {"official", "supergpt"} else None
-        ) if self._subagent_route == "auto" else self._subagent_route
-        for name, action in self._subagent_route_actions.items():
-            action.setChecked(name == self._subagent_route)
-        if previous != self._effective_subagent_route:
-            self.update()
-
-    def _set_pi_route(self, route: str | None):
-        self._pi_route = route if route in {"official", "wlb", "supergpt"} else None
-        for name, action in self._pi_route_actions.items():
-            action.setChecked(name == self._pi_route)
-
     def _refresh_router_state(self):
         if self._exit_requested:
             return
@@ -1478,11 +1426,6 @@ class TokenWidget(QWidget):
             result.gpt_route if result.ok else None,
             result.gpt_effective_route if result.ok else None,
         )
-        self._set_subagent_route(
-            result.subagent_route if result.ok else None,
-            result.subagent_effective_route if result.ok else None,
-        )
-        self._set_pi_route(result.pi_route if result.ok else None)
         if self._queued_router_operation is not None:
             operation = self._queued_router_operation
             self._queued_router_operation = None
@@ -1510,8 +1453,6 @@ class TokenWidget(QWidget):
             return
         # QAction 点击会自动勾选；只展示已确认成功的实际路由。
         self._set_gpt_route(self._gpt_route, self._effective_gpt_route)
-        self._set_subagent_route(self._subagent_route)
-        self._set_pi_route(self._pi_route)
         if self._router_worker is not None:
             # 后台轮询不应吞掉菜单点击；检查结束后串行执行这次操作。
             if self._router_worker.operation == "status":
@@ -1536,13 +1477,6 @@ class TokenWidget(QWidget):
             "route-wlb": "正在切换到 WLB...",
             "route-supergpt": "正在切换到 SuperGPT...",
             "route-official": "正在切换到 GPT...",
-            "subagent-route-wlb": "正在切换子代理到 WLB...",
-            "subagent-route-supergpt": "正在切换子代理到 SuperGPT...",
-            "subagent-route-official": "正在切换子代理到 GPT...",
-            "subagent-route-auto": "正在启用子代理自动路由...",
-            "pi-route-wlb": "正在切换 Pi 到 WLB...",
-            "pi-route-supergpt": "正在切换 Pi 到 SuperGPT...",
-            "pi-route-official": "正在切换 Pi 到 GPT...",
         }
         for action in self._router_actions:
             action.setEnabled(False)
@@ -1569,11 +1503,6 @@ class TokenWidget(QWidget):
             result.gpt_route if result.ok else None,
             result.gpt_effective_route if result.ok else None,
         )
-        self._set_subagent_route(
-            result.subagent_route if result.ok else None,
-            result.subagent_effective_route if result.ok else None,
-        )
-        self._set_pi_route(result.pi_route if result.ok else None)
 
         summary = result.message or ("路由操作成功" if result.ok else "路由操作失败")
         self._set_router_status(summary, result.ok, clear_after=5000)

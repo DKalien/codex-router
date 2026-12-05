@@ -100,8 +100,6 @@ export function createAutoRouteController({
   timeoutMs = 5000,
   now = Date.now,
   fetchImpl = globalThis.fetch,
-  queryWlb = true,
-  routeOrder = ROUTES,
 }) {
   const cache = new Map();
   async function query(url, headers, parser) {
@@ -120,36 +118,27 @@ export function createAutoRouteController({
       return parser(JSON.parse(text));
     } finally { clearTimeout(timer); }
   }
+  async function wlbUsage() {
+    const { baseUrl, credential } = getWlbConnection();
+    if (typeof credential !== "string" || !credential || typeof baseUrl !== "string" || !baseUrl.trim()) throw unavailable();
+    let base = baseUrl.trim().replace(/\/+$/, "");
+    if (!/\/v1\/usage$/i.test(base)) base += /\/v1$/i.test(base) ? "/usage" : "/v1/usage";
+    return query(base, { authorization: "Bearer " + credential }, parseWlbUsage);
+  }
+  async function officialUsage(headers) {
+    if (typeof headers.authorization !== "string" || !headers.authorization.trim()) throw unavailable();
+    const identity = { authorization: headers.authorization, "User-Agent": "Mozilla/5.0 Codex-Usage/1.0", Originator: "codex-cli" };
+    if (typeof headers["chatgpt-account-id"] === "string") identity["chatgpt-account-id"] = headers["chatgpt-account-id"];
+    return query(officialUsageUrl, identity, parseGptUsage);
+  }
   async function refresh(entry, headers) {
     const exclusions = new Map(entry.excluded);
-    const requests = [];
-    if (queryWlb) {
-      requests.push((async () => {
-        const { baseUrl, credential } = getWlbConnection();
-        if (typeof credential !== "string" || !credential || typeof baseUrl !== "string" || !baseUrl.trim()) throw unavailable();
-        let base = baseUrl.trim().replace(/\/+$/, "");
-        if (!/\/v1\/usage$/i.test(base)) base += /\/v1$/i.test(base) ? "/usage" : "/v1/usage";
-        return query(base, { authorization: "Bearer " + credential }, parseWlbUsage);
-      })());
-    }
-    requests.push((async () => {
-      if (typeof headers.authorization !== "string" || !headers.authorization.trim()) throw unavailable();
-      const identity = { authorization: headers.authorization, "User-Agent": "Mozilla/5.0 Codex-Usage/1.0", Originator: "codex-cli" };
-      if (typeof headers["chatgpt-account-id"] === "string") identity["chatgpt-account-id"] = headers["chatgpt-account-id"];
-      return query(officialUsageUrl, identity, parseGptUsage);
-    })());
-    const results = await Promise.allSettled(requests);
+    const results = await Promise.allSettled([wlbUsage(), officialUsage(headers)]);
+    const [wlbResult, gptResult] = results;
     entry.errors = [];
-    let index = 0;
-    if (queryWlb) {
-      const result = results[index++];
-      entry.wlb = result.status === "fulfilled" ? result.value : null;
-      if (result.status !== "fulfilled" || result.value.available === null) entry.errors.push("wlb: 额度查询失败或数据无效");
-      else if (entry.excluded.get("wlb") === exclusions.get("wlb")) entry.excluded.delete("wlb");
-    } else {
-      entry.wlb = null;
-    }
-    const gptResult = results[index];
+    entry.wlb = wlbResult.status === "fulfilled" ? wlbResult.value : null;
+    if (wlbResult.status !== "fulfilled" || wlbResult.value.available === null) entry.errors.push("wlb: 额度查询失败或数据无效");
+    else if (entry.excluded.get("wlb") === exclusions.get("wlb")) entry.excluded.delete("wlb");
     entry.gpt = gptResult.status === "fulfilled" ? gptResult.value : null;
     if (gptResult.status !== "fulfilled" || gptResult.value.available === null) entry.errors.push("gpt: 额度查询失败或数据无效");
     else if (entry.excluded.get("official") === exclusions.get("official")) entry.excluded.delete("official");
@@ -180,7 +169,7 @@ export function createAutoRouteController({
       const states = { wlb: entry.wlb?.available ?? null, official: entry.gpt?.available ?? null, supergpt: true };
       for (const route of entry.excluded.keys()) states[route] = false;
       let route;
-      for (const candidate of routeOrder) {
+      for (const candidate of ROUTES) {
         if (states[candidate] === false) continue;
         if (states[candidate] === true) route = candidate;
         break;

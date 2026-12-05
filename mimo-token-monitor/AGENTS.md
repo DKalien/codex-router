@@ -39,7 +39,7 @@ Python 模块采用单目录扁平结构：
 - **usage_url.py** — WLB / SuperGPT 共用的 Base URL 安全校验与 `/v1/usage` 规范化：默认仅 HTTPS、禁止 URL 内嵌用户名/密码、查询参数与片段，校验失败的消息不回显输入原文；仅显式开启 `MIMO_TOKEN_MONITOR_ALLOW_HTTP_LOOPBACK` 时允许 loopback 主机的 `http://`（本地测试）。请求路径与设置界面共用此规则；旧配置中的非默认域名首次使用前必须由用户确认（记入 `approved_base_url_hosts`），确认前不发送共享 Key。
 - **api_client.py** — API 客户端。包含 MiMo、WLB 与 GPT 5 小时/周限额查询；MiMo 套餐额度和 WLB 用量使用独立 `requests.Session` 并设置 `trust_env=False`，默认直连且不读取系统代理环境变量；WLB 用量请求禁止跟随重定向（`allow_redirects=False`，3xx 返回脱敏的配置错误），Base URL 发送密钥前先经 `usage_url` 校验；WLB 从 `/v1/usage` 的 `rate_limits` 精确读取 `7d` 窗口并保留既有扁平字段，同时从同一响应附加 `daily` 的 `1d` 窗口（缺少 `1d` 只显示无数据，不影响 `7d` 成功），供总览和详情显示；当日、周窗口同时返回时，总览中的日剩余百分比以日、周两者剩余量的较小值计算，原始日/周 `limit` 字段保持不变；GPT 查询依次尝试本机 Codex 登录、ChatGPT Session Cookie 和本地会话记录，并对网络、429、5xx 瞬时失败重试一次；共享解析器按时长将单个 7 天 primary 窗口（`window_minutes=10080` 或 `limit_window_seconds=604800`）归入周窗口，缺失的 5 小时窗口保持无数据，网络失败后本地会话仍可兜底；每个窗口保留 `window_seconds` 供 UI 按实际时长标注，会员过期后的免费套餐只返回 30 天窗口或仅 `plan_type` 时仍视为实时成功，缺失的周窗口显示无数据且不回退历史。
 - **widget.py** — 全部 UI 代码。`FetchWorker(QThread)` 后台线程发请求，`SettingsDialog` 设置表单，`TokenWidget` 主悬浮窗（自定义 `paintEvent`、拖动+边缘吸附、跨屏跨窗口吸附、标题栏置顶按钮、右键菜单、定时刷新、数据解析、tooltip、系统托盘）。托盘通过后台线程显示 Codex Router 当前开关状态并提供启停和重启入口，以及重启悬浮窗入口。
-- **router_control.py** — Codex Router 托盘操作边界。优先从安装清单读取源码目录，可由 `MIMO_TOKEN_MONITOR_ROUTER_ROOT` 覆盖；状态读取复用 Router 的 `status.mjs --json`，主代理 GPT/WLB/SuperGPT/自动切换调用 `gpt-route.mjs official|wlb|supergpt|auto`，子代理供应商切换调用 `gpt-route.mjs subagent official|wlb|supergpt|auto`，Pi 路由切换调用 `gpt-route.mjs pi official|wlb|supergpt`，其余操作只串行调用路由器现有脚本，并在首个失败处停止。
+- **router_control.py** — Codex Router 托盘操作边界。优先从安装清单读取源码目录，可由 `MIMO_TOKEN_MONITOR_ROUTER_ROOT` 覆盖；状态读取复用 Router 的 `status.mjs --json`，主代理 GPT/WLB/SuperGPT/自动切换调用 `gpt-route.mjs official|wlb|supergpt|auto`，其余操作只串行调用路由器现有脚本，并在首个失败处停止。
 - **claude_profiles.py** — Claude Code 配置模板与切换。首次使用从 `~/.claude/settings.json` 创建 `~/.claude/claude_profiles.json` 的 `API-Claude` 模板；托盘可切换模板，原子写回 settings.json 时只替换指定 `env` 参数，保留 hooks、权限和插件等其他内容。
 - **window_snap.py** — Win32 顶层窗口枚举、窗口标题筛选、Qt 逻辑坐标与 Win32 物理像素坐标转换，以及跨屏跨窗口边框吸附的纯几何计算。
 - **provider_keys.py** — WLB / SuperGPT 共享密钥边界。复用 Router 的 `writeProviderCredential`，只通过子进程 stdin 传密钥，沿用其原子写入和私有 ACL；`enableProvider` 仅在设置窗口显式保存密钥时调用，迁移旧配置只写密钥、不改供应商启用状态。读取区分环境变量覆盖（`env_override`）与持久存储（`read_persistent_key`），迁移比对先看环境变量覆盖、再看持久存储的生效值。读取每次刷新重新进行，兼容供应商环境变量、Router 状态目录及旧目录；拒绝符号链接和非普通文件。保存遇到不同值的环境变量覆盖时拒绝操作；超时或部分成功返回脱敏且明确的错误。设置窗口用后台线程保存，留空不改密钥、不回显现有值；保存成功后双方后续请求生效，不重启 Router。SQLite / JSON 不再保存供应商 Key，旧配置仅作一次性迁移来源，成功前不丢弃旧值。
@@ -60,13 +60,12 @@ Python 模块采用单目录扁平结构：
 - SuperGPT API 余额为 0 时仍显示金额，进度条为空。
 - 系统托盘：`QSystemTrayIcon` 实现最小化到托盘，右上角绘制最小化按钮（`─`），双击托盘图标恢复窗口，托盘 tooltip 与悬浮窗同步更新；“重启悬浮窗”直接退出当前进程并在释放单实例锁后启动新进程。
 - 托盘菜单诊断由 `widget.py` 在弹出前归零非零边距，并在系统临时目录记录进程 probe 与异常几何信息，详见 [README 的诊断步骤](README.md#托盘菜单异常诊断)。弹出后窗口大于 `sizeHint` 时缩回并按尺寸差移动同样的偏移，保持右下角托盘/任务栏锚点；小于 `sizeHint` 的屏幕边缘夹取不补偿。注入边距的复现与真实偶发故障的触发原因须分开记录，后者仍待现场验证。
-- Codex Router 维护：`router_control.py` 优先使用 `MIMO_TOKEN_MONITOR_ROUTER_ROOT`，否则按 `$CODEX_HOME`（默认 `~/.codex`）读取 `codex-router/install-manifest.json` 的 `current.sourceRoot`，并校验所需入口文件。状态调用 `node src/status.mjs --json`；主代理 GPT/WLB/SuperGPT 切换调用 `node src/gpt-route.mjs official|wlb|supergpt`，子代理供应商切换调用 `node src/gpt-route.mjs subagent official|wlb|supergpt|auto`，Pi 路由切换调用 `node src/gpt-route.mjs pi official|wlb|supergpt`（先检查 Router 已开启，不自动启停服务）；启停复用 `codex-router.ps1 enable|disable`；重启调用 `node src/service.mjs restart`。全部命令由 `RouterWorker` 后台串行执行，首个失败即停止，操作期间禁用路由菜单并阻止退出；托盘菜单关闭后的状态刷新延迟到事件循环下一轮，避免覆盖刚触发的操作。
+- Codex Router 维护：`router_control.py` 优先使用 `MIMO_TOKEN_MONITOR_ROUTER_ROOT`，否则按 `$CODEX_HOME`（默认 `~/.codex`）读取 `codex-router/install-manifest.json` 的 `current.sourceRoot`，并校验所需入口文件。状态调用 `node src/status.mjs --json`；主代理 GPT/WLB/SuperGPT/自动切换调用 `node src/gpt-route.mjs official|wlb|supergpt|auto`（先检查 Router 已开启，不自动启停服务）；启停复用 `codex-router.ps1 enable|disable`；重启调用 `node src/service.mjs restart`。全部命令由 `RouterWorker` 后台串行执行，首个失败即停止，操作期间禁用路由菜单并阻止退出；托盘菜单关闭后的状态刷新延迟到事件循环下一轮，避免覆盖刚触发的操作。
 - 路由操作开始时，悬浮窗底部显示进行中状态，完成后显示成功或失败摘要并在 5 秒后清除；托盘通知仍保留，用于即时反馈。
 - 单实例：使用 Windows Mutex 防止重复启动，并通过命名事件唤醒已有窗口；禁止把第二次启动保留在阻塞提示框中。
 - 进度条填充圆角动态调整：当填充宽度较小时，圆角半径限制为 `min(4, fill_w//2)`，避免超出外框圆角范围。
 - 今日估算按本地日期记录首次成功采样的 `used_credits` 作为基线，并持久化以便重启后继续计算。换日、换账期、换 Key 或区域、计数回退时重新建立基线。
-- 子代理供应商：托盘“路由控制 → 子代理供应商”独立选择自动（GPT → SuperGPT）/ WLB / SuperGPT / GPT（官方），按 `RouterResult.subagent_route` 勾选；选择对所有任务后续已识别的原生 GPT 子代理请求生效。
-- Pi 路由：托盘“路由控制 → Pi 路由”独立选择 WLB / SuperGPT / GPT（官方），按 `RouterResult.pi_route` 勾选；仅影响 Pi 的 GPT 请求，不改变 Codex 主代理/子代理路由与用量标题高亮，Pi 无 auto 模式。
+- 已识别的 Codex 原生 GPT 子代理固定使用官方后端。托盘只提供 Codex 主代理的供应商选择。
 - 路由高亮：菜单用 `RouterResult.gpt_route` 勾选配置模式（含 `auto`）；自动模式的高亮使用 `gpt_effective_route`，首次尚未判断时不高亮；手动模式沿用原高亮。有效档位为 `official` / `wlb` 时，总览对应 GPT / WLB 整行标题使用 `ACCENT_GREEN`，WLB 单独页面标题同步变绿；状态未知时不高亮。托盘切换项只勾选已确认成功的路由；`supergpt` 勾选 SuperGPT 菜单项并高亮余额标题，不高亮现有官方 GPT / WLB 用量栏。启动、菜单关闭后及每 30 秒后台刷新状态，菜单可见或操作进行中跳过；退出时停止轮询。官方直连显示 GPT，Router 已接入但不健康时不显示绿色。
 - 自动主路由：主代理可用 `route auto` 启用自动模式，按 **WLB → 官方 GPT → SuperGPT** 的顺序选择；
   额度恢复后，后续请求自动回到最高可用档，配置模式始终保持 `auto`。WLB 读取原始 `1d` / `7d`
@@ -75,7 +74,7 @@ Python 模块采用单目录扁平结构：
   Node Router 在请求到来时刷新额度，默认缓存 30 秒；没有整机常驻定时器，悬浮窗也不参与额度决策。
   同一请求至多尝试三家、每家一次，只有明确额度失败且尚未输出时才继续降级，SuperGPT 为终点。
   查询失败时保留已有档位；首次无法可靠判断则明确报错，不凭网络、认证或普通限流错误猜测额度。
-  子代理 auto 按官方 GPT → SuperGPT 自动切换，阈值与主代理一致；WLB 不进入子代理自动循环。`codex-auto-review` 特殊模型继续使用官方。
+  `codex-auto-review` 模型使用官方后端。
 - SuperGPT 余额：总览第一行标题为 Mimo，进度条为 111 px，与 WLB 左侧进度条对齐，间隔 6 px 后右侧 111 px 显示 API余额标题和右对齐金额；下方同一条血条按每 100 原币种（USD/CNY，无需换算汇率）分层，用 `divmod` 计算层数与当前层比例，整百停留在当前满层。第一层沿用剩余量绿/黄/红阈值，多层颜色按绿/蓝/紫/青循环，仅绘制上一层底色与当前层覆盖，绘制次数不随层数增加；多层条内右侧显示 7pt 小号深色 `×层数`，保留原条宽，过长时省略（完整层数见 tooltip）。250 为第二层满色作底、第三层覆盖 50%，200 为第二层满条，100 为第一层满条；不增加行数或窗口高度。独立 `SuperGPTBalanceWorker` 后台查询，仅总览页刷新，防止重复启动；退出时中断并等待线程。失败保留旧余额、层数、进度和原有颜色，tooltip 显示完整金额、完整层数、每层额度、当前层百分比、独立的最后成功时间与失败原因；零或负余额仍显示金额但血条为空，未知余额不填充，长金额缩小字号或省略。
 - 总览使用 9pt 单行双栏标签：Mimo 标题显示手填订阅到期日的剩余天数（无效日期不加后缀）；WLB 左侧显示 `WLB - HH:MM`（缺失时为 `WLB - --:--`），右侧显示距周重置的剩余时长；GPT 左侧显示 `GPT - HH:MM`（缺失时为 `GPT - --:--`）和右对齐百分比，右侧显示距周重置的剩余时长。WLB 和 GPT 的周重置均按实际剩余时长计算，满 24 小时按整天显示，不足 24 小时显示小时和分钟，缺失时为 `--天`。WLB 日/周限额、GPT 5 小时/周限额均使用左右分段进度条，Mimo、WLB 日/周和 GPT 5 小时/周的百分比文字及 tooltip 均显示剩余比例（100% 减去规范化后的已用比例），总览和详情进度条均按剩余比例填充：大于 50% 为绿色、大于 20% 至 50% 为黄色、20% 及以下为红色，零剩余或未知额度为空条；共享详情绘制函数仍接收已用比例。百分比右对齐且标签自动省略避免重叠。错误摘要只显示一次供应商名称，原始错误已有供应商前缀时会在 UI 展示层去重；刷新失败时保留上次成功数据，界面与 tooltip 会标明数据已过期，并展示本机 Codex 登录、ChatGPT Cookie、本地会话三路的具体失败原因。
 - 日常启动器：`launcher.py` 会被打包成轻量的 `dist/MiMo-Token-Monitor.exe`，从项目根目录或 `dist` 启动时读取项目中的 `main.py`。业务源码变更后只需重启启动器；只有修改启动器时才运行 `./build-launcher.ps1`。完整独立发行版仍使用 `MiMo-Token-Monitor.spec`，轻量构建不得覆盖该 spec。

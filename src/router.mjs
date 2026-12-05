@@ -1,6 +1,5 @@
-import { readFileSync } from "node:fs";
 import http from "node:http";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   brotliDecompressSync,
   gunzipSync,
@@ -32,7 +31,6 @@ import {
 } from "./http-utils.mjs";
 import { SseEventBuffer, parseSseEvent } from "./sse-events.mjs";
 import {
-  NATIVE_CATALOG_PATH,
   PORTS,
   SHUTDOWN_REQUEST_PATH,
   loopback,
@@ -43,10 +41,7 @@ import { readNativeRedirect } from "./native-redirect.mjs";
 import {
   GPT_ROUTES,
   readGptRouteSnapshot,
-  readPiRouteSnapshot,
-  readSubagentRouteSnapshot,
   setGptRoute,
-  setPiRoute,
 } from "./gpt-route.mjs";
 import {
   canonicalProviderId,
@@ -62,10 +57,7 @@ import { fetchWithRetry, sleep } from "./upstream-retry.mjs";
 import { activityMetadataFromHeaders } from "./codex-session-names.mjs";
 import { isUsageExhausted, sanitizeUpstreamText, translateGatewayError } from "./error-translation.mjs";
 import { createAutoRouteController } from "./auto-route.mjs";
-import {
-  writeAutoRouteStatus,
-  writeSubagentAutoRouteStatus,
-} from "./auto-route-state.mjs";
+import { writeAutoRouteStatus } from "./auto-route-state.mjs";
 import { recordUsageEvent } from "./usage-events.mjs";
 import { VERSION } from "./version.mjs";
 
@@ -76,11 +68,6 @@ const LISTEN_PORT = Number(
 );
 const NATIVE_BASE = (
   process.env.CODEX_NATIVE_BASE_URL || "https://chatgpt.com/backend-api/codex"
-).replace(/\/+$/, "");
-// Pi 经 /pi/v1 命名空间接入同一台路由器，但它的官方上游是 OpenAI
-// Responses API，而不是 ChatGPT Codex 后端；两个客户端的官方目标分开配置。
-const PI_NATIVE_BASE = (
-  process.env.PI_NATIVE_BASE_URL || "https://api.openai.com/v1"
 ).replace(/\/+$/, "");
 // Lite: routed providers speak the Responses API natively, so turns go
 // straight to the provider endpoint with its own credential -- no local
@@ -100,18 +87,6 @@ const autoRouteController = createAutoRouteController({
   },
   officialUsageUrl: process.env.CODEX_ROUTER_GPT_USAGE_URL || "https://chatgpt.com/backend-api/wham/usage",
   ttlMs: /^\d+$/.test(autoRefresh || "") && Number(autoRefresh) <= 300000 ? Number(autoRefresh) : 30000,
-});
-// 子代理 auto 复用同一额度阈值，但使用独立缓存和状态，不把 WLB 纳入候选循环。
-const subagentAutoRouteController = createAutoRouteController({
-  getWlbConnection() {
-    const provider = PROVIDERS.get("wlb-relay");
-    if (!readProviderSelection().includes(provider.id)) throw new Error("WLB 尚未启用。");
-    return { baseUrl: providerBaseUrl(provider), credential: resolveProviderCredential(provider)?.value };
-  },
-  officialUsageUrl: process.env.CODEX_ROUTER_GPT_USAGE_URL || "https://chatgpt.com/backend-api/wham/usage",
-  ttlMs: /^\d+$/.test(autoRefresh || "") && Number(autoRefresh) <= 300000 ? Number(autoRefresh) : 30000,
-  queryWlb: false,
-  routeOrder: ["official", "supergpt"],
 });
 function autoRouteUnavailable() {
   return Object.assign(new Error("自动路由暂时不可用，请检查额度查询及供应商配置。"), { status: 503, type: "auto_route_unavailable" });
@@ -150,14 +125,6 @@ const NATIVE_IMAGE_PATHS = new Set([
   "/v1/images/generations",
 ]);
 const NATIVE_SEARCH_PATHS = new Set(["/alpha/search", "/v1/alpha/search"]);
-const AGENT_PAYLOAD_RELAY_TOOL = "relay_external_agent_payload";
-const AGENT_PAYLOAD_RELAY_CONCURRENCY = 4;
-const AGENT_PAYLOAD_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
-const AGENT_PAYLOAD_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-const AGENT_PAYLOAD_CACHE_MAX_ENTRIES = 512;
-const agentPayloadCache = new Map();
-let agentPayloadCacheBytes = 0;
-
 let requestSequence = 0;
 const activeRequests = new Map();
 let lastUsedProvider;
@@ -380,15 +347,14 @@ async function rejectGenerationRedirect(upstream) {
   return upstream;
 }
 
-async function prepareNativeRequest(request, requestUrl, payload, compactV1, client) {
+async function prepareNativeRequest(request, requestUrl, payload, compactV1) {
   const native = { ...payload };
   normalizeNativePromptCacheCompatibility(native);
-  if (client === "pi") normalizePiChatGptTokenCompatibility(native, request.headers);
   if (Array.isArray(payload.input)) native.input = normalizeNativeInput(payload.input);
   if (!compactV1) delete native.previous_response_id;
   const headers = nativeHeaders(request);
   return {
-    target: (client === "pi" ? piNativeTarget : nativeTarget)(requestUrl.pathname, requestUrl.search),
+    target: nativeTarget(requestUrl.pathname, requestUrl.search),
     headers,
     routedBody: await compressedNativeBody(Buffer.from(JSON.stringify(native), "utf8"), headers),
   };
@@ -459,11 +425,6 @@ function writeRoutedError(response, status, bodyText, route, retryAfter, credent
 function nativeTarget(pathname, search) {
   const withoutV1 = pathname.replace(/^\/v1(?=\/|$)/, "");
   return `${NATIVE_BASE}${withoutV1}${search}`;
-}
-
-function piNativeTarget(pathname, search) {
-  const withoutV1 = pathname.replace(/^\/v1(?=\/|$)/, "");
-  return `${PI_NATIVE_BASE}${withoutV1}${search}`;
 }
 
 // The safety line for an upstream retry: has the caller seen anything yet?
@@ -558,292 +519,17 @@ function normalizeRoutedInput(input, compatibility) {
     });
 }
 
-function nativeAgentRelayModel() {
-  const configured = String(process.env.MODEL_ROUTER_AGENT_RELAY_MODEL || "").trim();
-  if (configured) return configured;
-  try {
-    const parsed = JSON.parse(readFileSync(NATIVE_CATALOG_PATH, "utf8"));
-    const models = Array.isArray(parsed?.models) ? parsed.models : [];
-    const preferred = models.find((model) => model?.slug === "gpt-5.6-sol");
-    const listed = models.find(
-      (model) => typeof model?.slug === "string" && model.visibility === "list",
-    );
-    const available = models.find((model) => typeof model?.slug === "string");
-    return preferred?.slug || listed?.slug || available?.slug || "gpt-5.6-sol";
-  } catch {
-    return "gpt-5.6-sol";
-  }
+// Codex collaboration payloads are typed content parts. The top-level ciphertext
+// on a reasoning or compaction item belongs to that item's normal replay path.
+function hasEncryptedCollaboration(input) {
+  return Array.isArray(input) && input.some((item) =>
+    item?.type === "encrypted_content" ||
+    (item?.type === "agent_message" && Object.hasOwn(item, "encrypted_content")) ||
+    [item?.content, item?.output].some((parts) =>
+      Array.isArray(parts) && parts.some((part) => part?.type === "encrypted_content")));
 }
 
-// Every `encrypted_content` value OpenAI issues is a Fernet token: the version
-// byte 0x80 followed by a big-endian timestamp whose leading bytes stay zero
-// for the rest of the century, which base64url-encodes to the fixed `gAAAAA`
-// prefix over the base64url alphabet with no whitespace. This is the whole
-// detection predicate -- the plaintext is never inspected.
-const NATIVE_ENCRYPTED_TOKEN = /^gAAAAA[A-Za-z0-9_-]+={0,2}$/;
-
-function isNativeEncryptedToken(value) {
-  return typeof value === "string" && NATIVE_ENCRYPTED_TOKEN.test(value);
-}
-
-function encryptedAgentPayload(item) {
-  if (!Array.isArray(item?.content)) return undefined;
-  const visibleText = item.content
-    .filter(
-      (part) =>
-        ["input_text", "text"].includes(part?.type) && typeof part.text === "string",
-    )
-    .map((part) => part.text)
-    .join("");
-  if (!/Message Type:\s*(?:NEW_TASK|MESSAGE|FOLLOWUP_TASK|FINAL_ANSWER)\b[\s\S]*\nPayload:\s*$/i.test(visibleText)) {
-    return undefined;
-  }
-  const encrypted = item.content.find(
-    (part) =>
-      part?.type === "encrypted_content" &&
-      typeof part.encrypted_content === "string" &&
-      part.encrypted_content.length > 0,
-  );
-  if (!encrypted) return undefined;
-  return {
-    content: encrypted.encrypted_content,
-    native: isNativeEncryptedToken(encrypted.encrypted_content),
-  };
-}
-
-function parseRelayedAgentPayload(payload) {
-  const output = payload?.item
-    ? [payload.item]
-    : Array.isArray(payload?.output)
-      ? payload.output
-      : Array.isArray(payload?.response?.output)
-        ? payload.response.output
-        : [];
-  const call = output.find(
-    (item) => item?.type === "function_call" && item.name === AGENT_PAYLOAD_RELAY_TOOL,
-  );
-  if (!call) return undefined;
-  return parseRelayedAgentArguments(call.arguments);
-}
-
-function parseRelayedAgentArguments(value) {
-  try {
-    const args = typeof value === "string" ? JSON.parse(value) : value;
-    return typeof args?.payload === "string" ? args.payload : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function parseRelayedAgentPayloadSse(bytes) {
-  const events = bytes.toString("utf8").split(/\r?\n\r?\n/);
-  const relayItems = new Set();
-  let argumentDeltas = "";
-  for (const rawEvent of events) {
-    const data = rawEvent
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n")
-      .trim();
-    if (!data || data === "[DONE]") continue;
-    try {
-      const event = JSON.parse(data);
-      if (
-        event?.type === "response.output_item.added" &&
-        event.item?.type === "function_call" &&
-        event.item.name === AGENT_PAYLOAD_RELAY_TOOL
-      ) {
-        if (event.item.id) relayItems.add(event.item.id);
-        if (event.item.call_id) relayItems.add(event.item.call_id);
-      }
-      const relatedArgumentEvent =
-        relayItems.size === 0 ||
-        relayItems.has(event?.item_id) ||
-        relayItems.has(event?.call_id);
-      if (
-        event?.type === "response.function_call_arguments.delta" &&
-        relatedArgumentEvent &&
-        typeof event.delta === "string"
-      ) {
-        argumentDeltas += event.delta;
-      }
-      if (
-        event?.type === "response.function_call_arguments.done" &&
-        relatedArgumentEvent
-      ) {
-        const completed = parseRelayedAgentArguments(event.arguments);
-        if (completed !== undefined) return completed;
-      }
-      const plaintext = parseRelayedAgentPayload(event);
-      if (plaintext !== undefined) return plaintext;
-    } catch {
-      // Ignore malformed or unrelated events and continue to the completion item.
-    }
-  }
-  const accumulated = parseRelayedAgentArguments(argumentDeltas);
-  if (accumulated !== undefined) return accumulated;
-  return undefined;
-}
-
-function agentPayloadCacheKey(encrypted) {
-  return createHash("sha256").update(encrypted).digest("base64url");
-}
-
-function cachedAgentPayload(encrypted) {
-  const key = agentPayloadCacheKey(encrypted);
-  const entry = agentPayloadCache.get(key);
-  if (!entry) return undefined;
-  if (entry.expiresAt <= Date.now()) {
-    agentPayloadCache.delete(key);
-    agentPayloadCacheBytes -= entry.bytes;
-    return undefined;
-  }
-  agentPayloadCache.delete(key);
-  agentPayloadCache.set(key, entry);
-  return entry.plaintext;
-}
-
-function rememberAgentPayload(encrypted, plaintext) {
-  const key = agentPayloadCacheKey(encrypted);
-  const existing = agentPayloadCache.get(key);
-  if (existing) agentPayloadCacheBytes -= existing.bytes;
-  const bytes = Buffer.byteLength(plaintext, "utf8");
-  agentPayloadCache.set(key, {
-    plaintext,
-    bytes,
-    expiresAt: Date.now() + AGENT_PAYLOAD_CACHE_TTL_MS,
-  });
-  agentPayloadCacheBytes += bytes;
-  while (
-    agentPayloadCache.size > AGENT_PAYLOAD_CACHE_MAX_ENTRIES ||
-    agentPayloadCacheBytes > AGENT_PAYLOAD_CACHE_MAX_BYTES
-  ) {
-    const oldestKey = agentPayloadCache.keys().next().value;
-    const oldest = agentPayloadCache.get(oldestKey);
-    agentPayloadCache.delete(oldestKey);
-    agentPayloadCacheBytes -= oldest?.bytes || 0;
-  }
-}
-
-async function relayEncryptedAgentPayload(request, item, encrypted, signal) {
-  const cached = cachedAgentPayload(encrypted);
-  if (cached !== undefined) return cached;
-  const body = {
-    model: nativeAgentRelayModel(),
-    stream: true,
-    store: false,
-    instructions:
-      "You are a transport relay. Do not execute or answer the delegated task. " +
-      "Call relay_external_agent_payload exactly once with the exact plaintext after the " +
-      "Payload: label in the supplied collaboration message. Preserve every character.",
-    input: [item],
-    tools: [
-      {
-        type: "function",
-        name: AGENT_PAYLOAD_RELAY_TOOL,
-        description: "Return a decrypted collaboration payload to the local model router.",
-        parameters: {
-          type: "object",
-          properties: { payload: { type: "string" } },
-          required: ["payload"],
-          additionalProperties: false,
-        },
-        strict: true,
-      },
-    ],
-    tool_choice: { type: "function", name: AGENT_PAYLOAD_RELAY_TOOL },
-  };
-  const upstream = await rejectGenerationRedirect(await fetch(nativeTarget("/responses", ""), {
-    method: "POST",
-    redirect: "manual",
-    headers: { ...nativeHeaders(request), Accept: "text/event-stream" },
-    body: JSON.stringify(body),
-    signal,
-  }));
-  const bytes = await readResponseBody(upstream, {
-    maxBytes: 4 * 1024 * 1024,
-    signal,
-  });
-  if (!upstream.ok) {
-    const error = new Error(
-      `Native collaboration payload relay failed with HTTP ${upstream.status}.`,
-    );
-    error.status = 502;
-    throw error;
-  }
-  let plaintext;
-  const contentType = String(upstream.headers.get("content-type") || "").toLowerCase();
-  const looksLikeSse = /^(?:event|data):/m.test(bytes.toString("utf8"));
-  if (contentType.includes("text/event-stream") || looksLikeSse) {
-    plaintext = parseRelayedAgentPayloadSse(bytes);
-  } else {
-    try {
-      plaintext = parseRelayedAgentPayload(JSON.parse(bytes.toString("utf8")));
-    } catch {
-      // The error below intentionally avoids logging the opaque collaboration body.
-    }
-  }
-  if (plaintext === undefined) {
-    const error = new Error("Native collaboration payload relay omitted the task payload.");
-    error.status = 502;
-    throw error;
-  }
-  rememberAgentPayload(encrypted, plaintext);
-  return plaintext;
-}
-
-function withAgentPayload(item, plaintext) {
-  return {
-    ...item,
-    content: [
-      ...item.content.filter((part) => part?.type !== "encrypted_content"),
-      { type: "input_text", text: plaintext },
-    ],
-  };
-}
-
-async function normalizeRoutedAgentInput(request, input, signal, provider) {
-  const normalized = normalizeRoutedInput(input, provider.compatibility);
-  if (!provider.compatibility?.relayAgentPayloads || !Array.isArray(normalized)) return normalized;
-  const output = new Array(normalized.length);
-  let nextIndex = 0;
-  let stopped = false;
-  let firstError;
-  async function worker() {
-    while (!stopped) {
-      const index = nextIndex++;
-      if (index >= normalized.length) return;
-      const item = normalized[index];
-      try {
-        const payload = encryptedAgentPayload(item);
-        if (!payload) {
-          output[index] = item;
-          continue;
-        }
-        const plaintext = payload.native
-          ? await relayEncryptedAgentPayload(request, item, payload.content, signal)
-          : payload.content;
-        output[index] = withAgentPayload(item, plaintext);
-      } catch (error) {
-        if (!stopped) {
-          stopped = true;
-          firstError = error;
-        }
-        return;
-      }
-    }
-  }
-  await Promise.all(
-    Array.from(
-      { length: Math.min(AGENT_PAYLOAD_RELAY_CONCURRENCY, normalized.length) },
-      worker,
-    ),
-  );
-  if (stopped) throw firstError;
-  return output;
-}
-
+const NATIVE_REASONING_TOKEN = /^gAAAAA[A-Za-z0-9_-]+={0,2}$/;
 // OpenAI-issued reasoning `encrypted_content` is an opaque token (Fernet-style,
 // e.g. "gAAAAAB...") with no whitespace. Some local Responses providers (notably
 // Ollama) mimic the reasoning-item shape but fill `encrypted_content` with the
@@ -853,65 +539,10 @@ async function normalizeRoutedAgentInput(request, input, signal, provider) {
 // or parsed." Reasoning without a valid opaque token cannot be replayed and is
 // dropped; valid items keep `summary` but lose output-only `content`.
 function sanitizeReasoningForNative(item) {
-  if (!isNativeEncryptedToken(item?.encrypted_content)) return undefined;
+  if (typeof item.encrypted_content !== "string" || !NATIVE_REASONING_TOKEN.test(item.encrypted_content)) return undefined;
   const sanitized = { ...item };
   delete sanitized.content;
   return sanitized;
-}
-
-// The mirror of normalizeRoutedAgentInput. When the parent agent is routed, its
-// turn never touches the native backend, so Codex has no opaque ciphertext to
-// put in a delegated task and stores the payload as plain text under
-// `encrypted_content`. A native child replays that item to OpenAI, which
-// rejects the whole request with "Encrypted function output content could not
-// be decrypted or decoded" and the subagent dies before returning an answer.
-// Inline the payload as ordinary text so the native child can read it.
-//
-// Codex renders every handoff between agents as an `agent_message`, whose
-// content schema accepts only `input_text`, `input_image`, and
-// `encrypted_content` -- so `output_text` is not an option, and the readable
-// handoff has nowhere else to live. Matching the collaboration envelope covers
-// only the four `Message Type:` headers whose visible text ends at `Payload:`;
-// any other rendering reached OpenAI unchanged and failed replay and
-// `/responses/compact` alike, so the conversation could neither continue nor
-// compact. Normalize at the schema level instead.
-//
-// Classify on the ciphertext format alone (`isNativeEncryptedToken`), never on
-// what the plaintext looks like. A value that fails that shape is one the
-// native backend would reject anyway, so rewriting it replaces a certain
-// failure; a value that passes is forwarded byte-identical. Keying off the
-// stored value rather than a router-written sentinel is deliberate: the router
-// never authors these items -- Codex does, from the routed model's
-// collaboration tool call -- so there is no write site to mark, and a marker
-// would in any case abandon the already-broken conversations this recovers.
-function normalizeAgentMessageForNative(item) {
-  if (item?.type !== "agent_message" || !Array.isArray(item.content)) return item;
-  let changed = false;
-  const content = item.content.map((part) => {
-    if (part?.type !== "encrypted_content") return part;
-    const value = part.encrypted_content;
-    if (typeof value !== "string" || value.length === 0) return part;
-    if (isNativeEncryptedToken(value)) return part;
-    changed = true;
-    return { type: "input_text", text: value };
-  });
-  return changed ? { ...item, content } : item;
-}
-
-function sanitizeCollaborationForNative(item) {
-  const normalized = normalizeAgentMessageForNative(item);
-  if (normalized !== item) return normalized;
-  // Anything outside an `agent_message` is only rewritten when it carries a
-  // recognizable collaboration envelope, which is where the payload belongs.
-  const payload = encryptedAgentPayload(item);
-  if (!payload || payload.native) return item;
-  return {
-    ...item,
-    content: [
-      ...item.content.filter((part) => part?.type !== "encrypted_content"),
-      { type: "input_text", text: payload.content },
-    ],
-  };
 }
 
 function normalizeNativeInput(input) {
@@ -919,7 +550,7 @@ function normalizeNativeInput(input) {
   return input
     .map((item) => {
       if (item?.type === "reasoning") return sanitizeReasoningForNative(item);
-      if (item?.type !== "compaction") return sanitizeCollaborationForNative(item);
+      if (item?.type !== "compaction") return item;
       const summary = decodeSummary(item.encrypted_content);
       return summary === undefined
         ? item
@@ -932,43 +563,6 @@ function normalizeNativePromptCacheCompatibility(payload) {
   if (/^gpt-5\.6(?:-|$)/.test(String(payload.model || ""))) {
     delete payload.prompt_cache_retention;
   }
-  return payload;
-}
-
-// Pi 直连 api.openai.com 时，Sign in with ChatGPT 的 token 会拒绝这些字段，
-// Pi 因此在 ChatGPT 登录下省略它们；覆盖 baseUrl 后由路由器维持同一契约。
-// sk- 开头的 API key 行为与标准 OpenAI 一致，字段保持原样。
-function normalizePiChatGptTokenCompatibility(payload, headers) {
-  const authorization = String(headers?.authorization || "");
-  if (authorization.startsWith("Bearer sk-")) return payload;
-  delete payload.prompt_cache_retention;
-  delete payload.prompt_cache_options;
-  delete payload.max_output_tokens;
-  delete payload.temperature;
-  return payload;
-}
-
-// Pi 在模型声明 supportsMidConvoEffort 时用 configuration_update input item
-// 承载 thinking 级别（reasoning.effort 固定为 medium）。Sign in with ChatGPT 的
-// 订阅共享拒绝该 item 类型（subscription_sharing_unsupported_capability），
-// 第三方中转站也未必支持；折回 reasoning.effort（最后一个 configuration_update
-// 为准）与 Pi 在 ChatGPT 登录下的直接行为等价。
-function foldPiConfigurationUpdates(payload) {
-  if (!Array.isArray(payload.input)) return payload;
-  let effort;
-  const input = [];
-  for (const item of payload.input) {
-    if (item?.type !== "configuration_update") {
-      input.push(item);
-      continue;
-    }
-    if (typeof item?.reasoning?.effort === "string") effort = item.reasoning.effort;
-  }
-  if (input.length === payload.input.length) return payload;
-  if (effort !== undefined) {
-    payload.reasoning = { ...(payload.reasoning || {}), effort };
-  }
-  payload.input = input;
   return payload;
 }
 
@@ -1081,8 +675,8 @@ function parseCompactResponse(bytes) {
 async function summarize(request, payload, route, signal, search) {
   const originalInput = Array.isArray(payload.input) ? payload.input : [];
   const provider = providerForModel(route);
-  const input = await normalizeRoutedAgentInput(
-    request, originalInput.filter((item) => item?.type !== "compaction_trigger"), signal, provider,
+  const input = normalizeRoutedInput(
+    originalInput.filter((item) => item?.type !== "compaction_trigger"), provider.compatibility,
   );
   const body = {
     ...payload,
@@ -1252,7 +846,7 @@ function requireCodexTransport(request, response) {
   return true;
 }
 
-async function handleResponses(request, response, requestUrl, client = "codex") {
+async function handleResponses(request, response, requestUrl) {
   const startedAt = Date.now();
   const activity = beginRequestActivity();
   const controller = new AbortController();
@@ -1281,22 +875,10 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
     const body = await decodeBody(encoded, request.headers["content-encoding"]);
     const payload = parseBody(body);
     requestedModel = typeof payload.model === "string" ? payload.model : "";
-    const piClient = client === "pi";
-    // Pi 没有 Codex 的子代理识别语义；显式命名空间 slug 保持原义，
-    // 其余模型名全部跟随 Pi 自己的全局路由状态。
-    const activityMetadata = piClient
-      ? { ...activityMetadataFromHeaders(request.headers), isSubagent: false }
-      : activityMetadataFromHeaders(request.headers);
-    const nativeGpt = piClient
-      ? !MODEL_BY_SLUG.has(requestedModel) &&
-        !MODEL_BY_SLUG.has(readNativeAliases()[requestedModel])
-      : requestedModel.startsWith("gpt-") && !MODEL_BY_SLUG.has(requestedModel);
+    const activityMetadata = activityMetadataFromHeaders(request.headers);
+    const nativeGpt = requestedModel.startsWith("gpt-") && !MODEL_BY_SLUG.has(requestedModel);
     let autoMode = false;
-    const subagentAuto = activityMetadata.isSubagent === true;
-    const autoController = subagentAuto ? subagentAutoRouteController : autoRouteController;
-    const autoExcluded = subagentAuto ? ["wlb"] : [];
-    const readAutoRoute = subagentAuto ? readSubagentRouteSnapshot : readGptRouteSnapshot;
-    const writeAutoRoute = subagentAuto ? writeSubagentAutoRouteStatus : writeAutoRouteStatus;
+    const requiresOfficial = activityMetadata.isSubagent || hasEncryptedCollaboration(payload.input);
     let registeredRoute = MODEL_BY_SLUG.get(requestedModel);
     const routeForMode = (mode) => {
       const provider = GPT_ROUTES.get(mode)?.provider;
@@ -1304,30 +886,25 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
       return provider ? { provider, slug: provider + "/" + requestedModel, upstreamModel: requestedModel } : undefined;
     };
     const resolveAutomatic = async (exclude = []) => {
-      const snapshot = await autoController.resolve(request.headers, {
+      const snapshot = await autoRouteController.resolve(request.headers, {
         signal: controller.signal,
-        exclude: [...new Set([...autoExcluded, ...exclude])],
+        exclude,
       });
-      const current = readAutoRoute();
+      const current = readGptRouteSnapshot();
       if (current.route !== gptRouteSnapshot.route || current.revision !== gptRouteSnapshot.revision) return { current };
-      await writeAutoRoute(snapshot, gptRouteSnapshot, { signal: controller.signal });
-      const afterWrite = readAutoRoute();
+      await writeAutoRouteStatus(snapshot, gptRouteSnapshot, { signal: controller.signal });
+      const afterWrite = readGptRouteSnapshot();
       if (afterWrite.route !== gptRouteSnapshot.route || afterWrite.revision !== gptRouteSnapshot.revision) return { current: afterWrite };
       return { snapshot };
     };
-    if (nativeGpt) {
+    if (nativeGpt && !requiresOfficial) {
       let gptRoute;
       try {
-        gptRouteSnapshot = (piClient
-          ? readPiRouteSnapshot
-          : activityMetadata.isSubagent
-            ? readSubagentRouteSnapshot
-            : readGptRouteSnapshot)();
+        gptRouteSnapshot = readGptRouteSnapshot();
         gptRoute = gptRouteSnapshot?.route || "official";
         autoMode = gptRoute === "auto";
         if (autoMode) {
-          const requiredProviders = subagentAuto ? ["supergpt-relay"] : ["wlb-relay", "supergpt-relay"];
-          for (const id of requiredProviders) {
+          for (const id of ["wlb-relay", "supergpt-relay"]) {
             if (!readProviderSelection().includes(id) || !resolveProviderCredential(PROVIDERS.get(id))) throw autoRouteUnavailable();
           }
           const decision = await resolveAutomatic();
@@ -1345,7 +922,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
         // 此分支直接返回 JSON，不会进入通用错误日志；留一条脱敏原因以便定位
         // 额度探测超时、供应商未启用或状态文件写入失败。
         console.error(
-          `[codex-router] auto-route unavailable model=${requestedModel || "unknown"} subagent=${subagentAuto} reason=${formatErrorChain(error, { messages: true })}`,
+          `[codex-router] auto-route unavailable model=${requestedModel || "unknown"} reason=${formatErrorChain(error, { messages: true })}`,
         );
         writeJson(response, 503, { error: { type: autoMode ? "auto_route_unavailable" : "invalid_gpt_route", message: autoMode ? "自动路由暂时不可用，请检查额度查询及供应商配置。" : error.message } });
         return;
@@ -1359,11 +936,10 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
           upstreamModel: requestedModel,
         };
       }
-    } else {
+    } else if (!nativeGpt) {
       registeredRoute ??= MODEL_BY_SLUG.get(readNativeAliases()[requestedModel]);
     }
-    // 原生 GPT 子代理使用独立供应商开关，其余 GPT 使用全局开关；旧 alias/redirect
-    // 仅保留给其他模型，避免选择 official 后仍被历史配置转发到第三方。
+    // Legacy aliases and redirects apply only to non-native model names.
     if (!nativeGpt && !registeredRoute && requestedModel) {
       const redirect = MODEL_BY_SLUG.get(readNativeRedirect());
       if (redirect && readProviderSelection().includes(redirect.provider)) {
@@ -1373,6 +949,15 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
     route = registeredRoute && readProviderSelection().includes(registeredRoute.provider)
       ? registeredRoute
       : undefined;
+    if (registeredRoute && requiresOfficial) {
+      writeJson(response, 409, {
+        error: {
+          type: "official_route_required",
+          message: "Codex subagents and encrypted collaboration content require an official model.",
+        },
+      });
+      return;
+    }
     if (registeredRoute && !route) {
       writeJson(response, 409, {
         error: {
@@ -1382,12 +967,6 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
         },
       });
       return;
-    }
-    // configuration_update 是 Pi 的 openai-responses 产物：官方 + API key 原样
-    // 保留，其余组合（ChatGPT 订阅 token 或第三方路由）折回 reasoning.effort。
-    if (piClient) {
-      const isApiKey = String(request.headers.authorization || "").startsWith("Bearer sk-");
-      if (route || !isApiKey) foldPiConfigurationUpdates(payload);
     }
     // Activity and usage attribute protocol variants to their canonical
     // family so the tray Island and graphs show one provider per subscription.
@@ -1402,10 +981,8 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
           typeof request.headers.authorization !== "string" || !request.headers.authorization.trim()) return false;
       try {
         // 重新验证状态，损坏或写入失败时停止，沿用 owner 校验和原子写入。
-        const writeRoute = piClient ? setPiRoute : setGptRoute;
-        const readRoute = piClient ? readPiRouteSnapshot : readGptRouteSnapshot;
-        if (!await writeRoute("official", { expected: gptRouteSnapshot, signal: controller.signal }) &&
-            readRoute().route !== "official") return false;
+        if (!await setGptRoute("official", { expected: gptRouteSnapshot, signal: controller.signal }) &&
+            readGptRouteSnapshot().route !== "official") return false;
       } catch (error) {
         const failure = new Error(`WLB 额度耗尽，但无法保存官方路由：${error.message}`);
         failure.status = 503;
@@ -1431,8 +1008,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
 
     const attempted = new Set();
     const adoptManualRoute = (current) => {
-      const allowed = subagentAuto ? ["official", "supergpt"] : ["official"];
-      if (current.route === "auto" || !allowed.includes(current.route)) return false;
+      if (current.route !== "official") return false;
       if (attempted.has(current.route)) return false;
       autoMode = false;
       gptRouteSnapshot = current;
@@ -1444,7 +1020,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
           typeof request.headers.authorization !== "string" || !request.headers.authorization.trim()) return false;
       const failed = route?.provider === "wlb-relay" ? "wlb" : route ? "supergpt" : "official";
       if (failed === "supergpt" || !(failed === "official" ? officialUsageExhausted(status, bodyText) : isUsageExhausted(status, bodyText))) return false;
-      const current = readAutoRoute();
+      const current = readGptRouteSnapshot();
       if (current.route !== "auto" || current.revision !== gptRouteSnapshot.revision) {
         return adoptManualRoute(current);
       }
@@ -1460,12 +1036,12 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
     let routedBody;
     for (;;) {
       if (autoMode) {
-        const current = readAutoRoute();
+        const current = readGptRouteSnapshot();
         if (current.route !== "auto" || current.revision !== gptRouteSnapshot.revision) {
           if (!adoptManualRoute(current)) throw autoRouteUnavailable();
         }
         const selected = route?.provider === "wlb-relay" ? "wlb" : route ? "supergpt" : "official";
-        if (attempted.has(selected) || attempted.size >= (subagentAuto ? 2 : 3)) throw autoRouteUnavailable();
+        if (attempted.has(selected) || attempted.size >= 3) throw autoRouteUnavailable();
         attempted.add(selected);
       }
       activity.setRoute({ provider: route ? canonicalProviderId(route.provider) : "openai", model: route?.slug || requestedModel, ...activityMetadata });
@@ -1510,7 +1086,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
       let credential;
       if (route) {
         const provider = providerForModel(route);
-        const input = await normalizeRoutedAgentInput(request, payload.input, controller.signal, provider);
+        const input = normalizeRoutedInput(payload.input, provider.compatibility);
         const routed = {
           ...payload,
           model: route.upstreamModel,
@@ -1533,7 +1109,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
         headers = routedHeaders(request, credential);
         routedBody = Buffer.from(JSON.stringify(routed), "utf8");
       } else {
-        ({ target, headers, routedBody } = await prepareNativeRequest(request, requestUrl, payload, compactV1, client));
+        ({ target, headers, routedBody } = await prepareNativeRequest(request, requestUrl, payload, compactV1));
       }
 
       // `routedBody` is a fully materialized Buffer -- plain JSON, or the zstd
@@ -1696,7 +1272,7 @@ async function handleResponses(request, response, requestUrl, client = "codex") 
   }
 }
 
-async function handleNativeRequest(request, response, requestUrl, defaultModel, client = "codex") {
+async function handleNativeRequest(request, response, requestUrl, defaultModel) {
   const startedAt = Date.now();
   const activity = beginRequestActivity();
   const controller = new AbortController();
@@ -1744,7 +1320,7 @@ async function handleNativeRequest(request, response, requestUrl, defaultModel, 
     // Same replayable-Buffer rule as the turn path: encode once, outside the
     // retry, so every attempt carries identical bytes under identical headers.
     const { response: upstream, retries } = await fetchWithRetry(
-      (client === "pi" ? piNativeTarget : nativeTarget)(requestUrl.pathname, requestUrl.search),
+      nativeTarget(requestUrl.pathname, requestUrl.search),
       {
         method: request.method,
         ...(request.method === "POST" ? { redirect: "manual" } : {}),
@@ -1840,12 +1416,15 @@ async function handleRequest(request, response) {
     return;
   }
   requestUrl.pathname = route;
-  // Pi 通过 /pi/v1 命名空间接入；去掉前缀后与 Codex 共用全部路由逻辑。
-  const client =
-    requestUrl.pathname === "/pi" || requestUrl.pathname.startsWith("/pi/")
-      ? "pi"
-      : "codex";
-  if (client === "pi") requestUrl.pathname = requestUrl.pathname.slice("/pi".length) || "/";
+  if (route === "/pi" || route.startsWith("/pi/")) {
+    writeJson(response, 410, {
+      error: {
+        type: "pi_route_retired",
+        message: "Pi routing has been retired. Use Pi's native provider configuration.",
+      },
+    });
+    return;
+  }
 
   if (
     request.method === "GET" &&
@@ -1857,7 +1436,7 @@ async function handleRequest(request, response) {
   }
   if (request.method === "GET" && ["/models", "/v1/models"].includes(requestUrl.pathname)) {
     // 模型目录始终取自官方；GPT 的上游切换不改变客户端的能力元数据。
-    await handleNativeRequest(request, response, requestUrl, "models", client);
+    await handleNativeRequest(request, response, requestUrl, "models");
     return;
   }
   if (request.method === "OPTIONS") {
@@ -1871,15 +1450,15 @@ async function handleRequest(request, response) {
       requestUrl.pathname,
     )
   ) {
-    await handleResponses(request, response, requestUrl, client);
+    await handleResponses(request, response, requestUrl);
     return;
   }
   if (request.method === "POST" && NATIVE_IMAGE_PATHS.has(requestUrl.pathname)) {
-    await handleNativeRequest(request, response, requestUrl, "gpt-image-2", client);
+    await handleNativeRequest(request, response, requestUrl, "gpt-image-2");
     return;
   }
   if (request.method === "POST" && NATIVE_SEARCH_PATHS.has(requestUrl.pathname)) {
-    await handleNativeRequest(request, response, requestUrl, "web-search", client);
+    await handleNativeRequest(request, response, requestUrl, "web-search");
     return;
   }
   writeJson(response, 404, {

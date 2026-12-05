@@ -17,7 +17,6 @@
       { "type": "function_call_output", "call_id": "call_unpaired", "output": "unpaired" },
       { "type": "function_call_output", "namespace": "agent", "name": "snapshot", "output": { "text": "public fixture" } },
       { "type": "compaction", "encrypted_content": "provider-native-compaction-fixture" },
-      { "type": "agent_message", "content": [{ "type": "input_text", "text": "Message Type: MESSAGE\nPayload:" }, { "type": "encrypted_content", "encrypted_content": "provider collaboration fixture" }] },
       { "type": "future_input_item", "value": { "preserve": true } }
     ]
   },

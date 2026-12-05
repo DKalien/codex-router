@@ -314,13 +314,14 @@ test("SuperGPT 状态只检查自身选择和持久化凭据，不误用 WLB 状
   }
 });
 
-function runPiConfig(command, tempRoot, agentDir, stateDir, env = {}) {
+function runPiConfig(command, tempRoot, agentDir, stateDir) {
   return spawnSync(
     process.execPath,
     [path.join(root, "src/pi-config.mjs"), ...command],
     {
       cwd: root,
       encoding: "utf8",
+      windowsHide: true,
       env: {
         ...process.env,
         CODEX_HOME: tempRoot,
@@ -328,7 +329,6 @@ function runPiConfig(command, tempRoot, agentDir, stateDir, env = {}) {
         MODEL_ROUTER_STATE_DIR: stateDir,
         MODEL_ROUTER_PORT: "4102",
         PI_CODING_AGENT_DIR: agentDir,
-        ...env,
       },
     },
   );
@@ -340,11 +340,28 @@ function piFixture() {
   const agentDir = path.join(tempRoot, "pi-agent");
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(agentDir, { recursive: true });
-  writeFileSync(path.join(stateDir, "caller-secret"), `${callerSecret}\n`);
   return { tempRoot, stateDir, agentDir, modelsPath: path.join(agentDir, "models.json") };
 }
 
-test("pi enable 只改写 openai baseUrl 并保留用户其他 models.json 配置", () => {
+const legacyPiUrl = `http://127.0.0.1:4102/_codex-router/${callerSecret}/pi/v1`;
+
+test("pi disable 在有顶层元数据时保留 Pi 要求的空 providers", () => {
+  const { tempRoot, stateDir, agentDir, modelsPath } = piFixture();
+  const schema = { $schema: "https://pi.dev/schemas/models.schema.json" };
+  try {
+    for (const metadata of [schema, { ...schema, model_aliases: { local: "openai/gpt-test" } }]) {
+      const models = { ...metadata, providers: { openai: { baseUrl: legacyPiUrl } } };
+      writeFileSync(modelsPath, JSON.stringify(models));
+      const disabled = runPiConfig(["disable"], tempRoot, agentDir, stateDir);
+      assert.equal(disabled.status, 0, disabled.stderr);
+      assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), { ...metadata, providers: {} });
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("pi disable 移除旧托管 URL，保留模型覆写和其他供应商配置", () => {
   const { tempRoot, stateDir, agentDir, modelsPath } = piFixture();
   const original = {
     $schema: "https://pi.dev/schemas/models.schema.json",
@@ -353,76 +370,85 @@ test("pi enable 只改写 openai baseUrl 并保留用户其他 models.json 配�
       anthropic: { apiKey: "$ANTHROPIC_API_KEY" },
     },
   };
-  writeFileSync(modelsPath, JSON.stringify(original, null, 2));
-  const managedUrl = `http://127.0.0.1:4102/_codex-router/${callerSecret}/pi/v1`;
+  const managed = structuredClone(original);
+  managed.providers.openai.baseUrl = legacyPiUrl;
+  const before = JSON.stringify(managed);
+  writeFileSync(modelsPath, before);
+  const authPath = path.join(agentDir, "auth.json");
+  const auth = '{"openai":{"type":"api_key","key":"fake-pi-auth"}}\n';
+  writeFileSync(authPath, auth);
   try {
-    const enabled = runPiConfig(["enable"], tempRoot, agentDir, stateDir);
-    assert.equal(enabled.status, 0, enabled.stderr);
-    assert.equal(enabled.stdout.includes(callerSecret), false);
-    const afterEnable = JSON.parse(readFileSync(modelsPath, "utf8"));
-    assert.equal(afterEnable.providers.openai.baseUrl, managedUrl);
-    assert.deepEqual(afterEnable.providers.openai.modelOverrides, original.providers.openai.modelOverrides);
-    assert.deepEqual(afterEnable.providers.anthropic, original.providers.anthropic);
-    assert.equal(privateFileIsProtected(modelsPath), true);
-    // 重复启用幂等，不叠加配置。
-    assert.equal(runPiConfig(["enable"], tempRoot, agentDir, stateDir).status, 0);
-    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), afterEnable);
     const status = runPiConfig(["status", "--json"], tempRoot, agentDir, stateDir);
     assert.equal(status.status, 0, status.stderr);
-    assert.equal(status.stdout.includes(callerSecret), false);
-    assert.match(status.stdout, /\[REDACTED\]/);
+    assert.equal((status.stdout + status.stderr).includes(callerSecret), false);
     const parsed = JSON.parse(status.stdout);
+    assert.equal(parsed.retired, true);
     assert.equal(parsed.configured, true);
     assert.equal(parsed.managed, true);
+    assert.equal(readFileSync(modelsPath, "utf8"), before);
     const disabled = runPiConfig(["disable"], tempRoot, agentDir, stateDir);
     assert.equal(disabled.status, 0, disabled.stderr);
-    const afterDisable = JSON.parse(readFileSync(modelsPath, "utf8"));
-    assert.equal("baseUrl" in afterDisable.providers.openai, false);
-    assert.deepEqual(afterDisable.providers.openai.modelOverrides, original.providers.openai.modelOverrides);
-    assert.deepEqual(afterDisable.providers.anthropic, original.providers.anthropic);
+    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), original);
+    assert.equal(privateFileIsProtected(modelsPath), true);
     assert.equal(runPiConfig(["disable"], tempRoot, agentDir, stateDir).status, 0);
+    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), original);
+    assert.equal(readFileSync(authPath, "utf8"), auth);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
 
-test("pi enable 拒绝覆盖用户自有 baseUrl，disable 不改用户配置", () => {
+test("pi enable 已退役，pi disable 保留用户自有端点", () => {
   const { tempRoot, stateDir, agentDir, modelsPath } = piFixture();
-  const original = { providers: { openai: { baseUrl: "https://api.openai.com/v1" } } };
-  writeFileSync(modelsPath, JSON.stringify(original, null, 2));
   try {
+    const run = (...args) => runPiConfig(args, tempRoot, agentDir, stateDir);
+    const missing = run("enable");
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /退役/);
+    assert.equal(existsSync(modelsPath), false);
+    for (const baseUrl of ["https://upstream.invalid/test-user-endpoint", legacyPiUrl.replace(":4102", ":4103")]) {
+      const before = JSON.stringify({ providers: { openai: { baseUrl } } });
+      writeFileSync(modelsPath, before);
+      const enabled = run("enable", "--json");
+      assert.equal(enabled.status, 2);
+      assert.match(enabled.stderr, /退役/);
+      const status = run("status", "--json");
+      assert.equal(status.status, 0, status.stderr);
+      assert.equal(JSON.parse(status.stdout).managed, false);
+      const disabled = run("disable");
+      assert.equal(disabled.status, 0, disabled.stderr);
+      assert.equal(readFileSync(modelsPath, "utf8"), before);
+      for (const result of [enabled, status, disabled]) {
+        assert.equal((result.stdout + result.stderr).includes(baseUrl), false);
+        assert.equal((result.stdout + result.stderr).includes(callerSecret), false);
+      }
+    }
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("pi disable 保留损坏文件，清理仅含旧托管 URL 的文件", () => {
+  const { tempRoot, stateDir, agentDir, modelsPath } = piFixture();
+  const malformed = "fake-pi-key!\n";
+  try {
+    writeFileSync(modelsPath, malformed);
     const enabled = runPiConfig(["enable"], tempRoot, agentDir, stateDir);
-    assert.equal(enabled.status, 1);
-    assert.match(enabled.stderr, /Refusing to replace user-owned openai baseUrl/);
-    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), original);
-    const disabled = runPiConfig(["disable"], tempRoot, agentDir, stateDir);
-    assert.equal(disabled.status, 0, disabled.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), original);
-  } finally {
-    rmSync(tempRoot, { recursive: true, force: true });
-  }
-});
-
-test("pi enable 缺少 caller secret 失败；损坏的 models.json 不被改写；空配置在 disable 后删除", () => {
-  const { tempRoot, stateDir, agentDir, modelsPath } = piFixture();
-  rmSync(path.join(stateDir, "caller-secret"));
-  try {
-    assert.equal(runPiConfig(["enable"], tempRoot, agentDir, stateDir).status, 1);
-    writeFileSync(path.join(stateDir, "caller-secret"), `${callerSecret}\n`);
-    writeFileSync(modelsPath, "not json\n");
-    const corrupted = runPiConfig(["enable"], tempRoot, agentDir, stateDir);
+    assert.equal(enabled.status, 2);
+    assert.match(enabled.stderr, /退役/);
+    const corrupted = runPiConfig(["disable"], tempRoot, agentDir, stateDir);
     assert.equal(corrupted.status, 1);
-    assert.equal(readFileSync(modelsPath, "utf8"), "not json\n");
+    assert.equal(readFileSync(modelsPath, "utf8"), malformed);
     const status = runPiConfig(["status", "--json"], tempRoot, agentDir, stateDir);
     assert.equal(status.status, 0, status.stderr);
     assert.ok(JSON.parse(status.stdout).error);
-    rmSync(modelsPath);
-    assert.equal(runPiConfig(["enable"], tempRoot, agentDir, stateDir).status, 0);
-    assert.deepEqual(JSON.parse(readFileSync(modelsPath, "utf8")), {
-      providers: {
-        openai: { baseUrl: `http://127.0.0.1:4102/_codex-router/${callerSecret}/pi/v1` },
-      },
-    });
+    for (const result of [enabled, corrupted, status]) {
+      assert.equal((result.stdout + result.stderr).includes("fake-pi-key"), false);
+    }
+    writeFileSync(modelsPath, JSON.stringify({ providers: { openai: { baseUrl: legacyPiUrl } } }));
+    assert.equal(existsSync(path.join(stateDir, "caller-secret")), false);
+    assert.equal(runPiConfig(["disable"], tempRoot, agentDir, stateDir).status, 0);
+    assert.equal(existsSync(modelsPath), false);
     assert.equal(runPiConfig(["disable"], tempRoot, agentDir, stateDir).status, 0);
     assert.equal(existsSync(modelsPath), false);
   } finally {

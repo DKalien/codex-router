@@ -1,6 +1,6 @@
 # Router 请求与响应转换审计
 
-本审计对应 GitHub issue #5，覆盖 `lite` 的 Codex 主代理、子代理、Pi、手动和自动路由、
+本审计对应 GitHub issue #5，原始审计范围包括 `lite` 的 Codex 主代理、子代理、历史 Pi 接入、手动和自动路由、
 普通 Responses、compact v1 与 `compaction_trigger` v2。本地回归使用公开合成数据、假密钥和
 HTTP mock server。2026-11-13 完成一轮 WLB / SuperGPT 低成本真实端点 A/B，
 使用受保护凭据和短合成 fixture，结果与未完成项目见本文末尾的线上验证矩阵。
@@ -13,14 +13,13 @@ reasoning 和未知字段。模型按路由映射，查询参数保留。请求�
 供应商密钥。客户端的官方身份、账户、组织、项目、Cookie 和安装信息继续隔离。
 
 供应商片段中的可选 `compatibility` 对象逐项启用兼容行为，缺省值均为 `false`。
-未知配置项或非 boolean 值在加载注册表时拒绝。修改后需重启 Router。
+旧 `relayAgentPayloads` 布尔值在加载时忽略；其他未知配置项或非 boolean 值在加载注册表时拒绝。修改后需重启 Router。
 
 | 配置项 | 转换及理由 | 当前启用范围 | 证据与限制 |
 | --- | --- | --- | --- |
 | `orphanToolOutputs` | 缺少非空字符串 `call_id` 的工具结果折算为用户消息，保留 namespace/name/output | WLB、SuperGPT | `7f8719f5` 记录严格上游的 `requires call_id` 错误，`9e634821` 固定 Pi 和配对边界。2026-11-13 两家真实端点对孤立 fixture 均返回 400，经 Router 折算后均成功。属于历史上下文降级，非空但未配对的 ID 继续保留 |
 | `omitClientMetadata` | 删除 `client_metadata` | WLB、SuperGPT | `67da2a9f3` 的严格上游兼容记录。2026-11-13 两家均接受小型 metadata fixture。现有开关保留，待代表性 metadata 样本及独立 Review 后再决定是否关闭 |
 | `omitReasoningParameters` | 删除顶层 `reasoning` 与 `reasoning_effort`，保留 input 中的 reasoning item | 均关闭，按供应商显式启用 | 旧 keyless 普通请求曾自动剔除，原始 `997710d9` 注释针对 LiteLLM Ollama 路径。严格本地 mock 可复现字段存在时 400、剔除后 200，实际 Ollama / llama.cpp 版本支持情况待验证 |
-| `relayAgentPayloads` | 仅在识别到协作 envelope 时将 encrypted_content 转为可读 input_text，官方 token 需经官方 function-call relay | WLB、SuperGPT | 现有 `agent_message relay` 回归覆盖识别、顺序、有界并发和缓存。用于官方与第三方混合协作，未启用时原样保留供应商自己的协作项 |
 | `summarizeCompaction` | compact v1/v2 调用普通 `/responses`，强制流式摘要，返回 Router 管理的替换历史 | WLB、SuperGPT | `83b340dc` 记录 SuperGPT 非流式错误及缓冲超时。2026-11-13 两家摘要 v1/v2 均通过，SuperGPT 非流式返回 200 + SSE server_error 得到复现；两家原生 compact 探针均返回 502，能力结论仍待确认 |
 | `estimateZeroInputTokens` | 大请求明确报告零输入 Token 时将估算值写回 JSON/SSE usage | 均关闭 | `9478c4bc` 的原始证据针对已退役 OpenCode Go。仅显式启用时生效，`CODEX_ROUTER_ZERO_INPUT_ESTIMATE=0` 仍可强制关闭 |
 | `translateErrors` | 将上游错误转换为面向 Codex 的供应商错误提示 | WLB、SuperGPT | 保留现有错误格式与额度分类回归。关闭时保留标准 JSON error 的字段结构并脱敏，非标准错误继续安全封装 |
@@ -35,11 +34,9 @@ reasoning 和未知字段。模型按路由映射，查询参数保留。请求�
 | `normalizeRoutedInput` 的工具结果处理 | 仅 `orphanToolOutputs` 开启时折算 | 适用范围与配对限制见上表 |
 | `normalizeRoutedInput` 的摘要处理 | 仅解开 Router 自有 `kcr1:` 标记 | 兼容既有会话。未知供应商 compaction 保留原项，上游拒绝时显式报错，避免占位文本替换有效历史 |
 | 旧空消息过滤 | 已移除 | 原始注释及 `06064fc14` 指向已移除的 LiteLLM，当前两家缺少继续过滤的证据 |
-| `normalizeRoutedAgentInput` | 仅供应商显式开启 `relayAgentPayloads` | 标准连续会话保留协作原项，跨供应商处理遵循明确的 envelope 与 token 形状 |
 | `applyRoutedParameterCompatibility` | 普通、原生 compact 及摘要请求共用供应商级顶层参数处理 | `omitClientMetadata` 和 `omitReasoningParameters` 各自独立控制，推理参数剔除仅在显式开启时应用 |
-| `normalizeNativeInput` | 回到官方时恢复 kcr1 摘要、处理外部协作项，丢弃不符合原生 token 形状的 reasoning，移除合法 reasoning 的输出专用 content | 既有原生回放契约。token 形状检查不能证明密文的真实发行来源，跨供应商不透明密文仍可能被上游拒绝 |
+| `normalizeNativeInput` | 回到官方时恢复 kcr1 摘要，丢弃不符合原生 token 形状的 reasoning，移除合法 reasoning 的输出专用 content | 既有原生回放契约。token 形状检查不能证明密文的真实发行来源，跨供应商不透明密文仍可能被上游拒绝 |
 | `normalizeNativePromptCacheCompatibility` | 官方 GPT-5.6 删除 prompt_cache_retention | 既有客户端兼容回归，prompt_cache_options 保留 |
-| Pi 的两个兼容函数 | 非 sk- 官方请求删除订阅不支持的参数，订阅或第三方请求将 configuration_update 折回 reasoning.effort | Pi 客户端契约，官方 API key 原样保留，Pi 路由状态独立 |
 | `handleResponses` 的 previous_response_id | auto 请求删除该字段，普通官方重建请求也删除，手动第三方保留 | 维持现有全历史重放与自动切换契约，服务端 response ID 无法保证跨供应商复用 |
 | `summarize` / `handleRoutedCompaction` | 仅显式开启摘要兼容。去掉 compaction_trigger，追加摘要提示，设置 stream=true / tools=[]，删除 previous_response_id，按配置处理 client_metadata | 成功摘要才生成替换历史。空、失败、不完整及过大响应拒绝；成功 v1 保留有限用户消息与摘要，v2 生成 kcr1 项，均会改变历史结构 |
 | 原生第三方 compact | 未开启摘要兼容时保留端点、请求字段及响应字节，先有界验证结果 | v1/v2 均要求有效 compaction 输出。失败、不完整、空结果返回 502，成功 SSE 需等待验证完成后交付 |
@@ -74,7 +71,12 @@ LiteLLM 路径，当前直接 Responses 实现的能力需要按版本和端点�
 同样显示。提示只含供应商 ID 和迁移选项。显式选择任一 boolean 值后该提示解除。
 配置由用户维护并经重启加载。该能力按参数命名，拥有凭据的供应商也可以按需显式启用。
 
-## 本地 A/B 与回归验证
+## 历史验收记录
+
+以下 A/B、测试覆盖和行号记录适用于 2026-11-13 的审计版本。此后 Lite 已退役跨供应商子代理、协作转接及 Pi 接入。
+现行分流以[请求流程](HOW-IT-WORKS.md#请求流程)为准。
+
+### 本地 A/B 与回归验证
 
 `test/fixtures/responses-transparency.json` 固定顶层未知字段、client_metadata、服务端状态 ID、
 合法及未配对工具结果、孤立工具结果、空消息、reasoning、未知 input、供应商摘要与协作项。

@@ -5,8 +5,7 @@
 Codex 后端或已配置的第三方服务商。
 
 默认路由是 `official`。对官方目录中的 GPT 模型，主代理遵循全局 `official`/`wlb`/`supergpt`/`auto`
-开关；已识别的原生 `gpt-*` 子代理默认走官方，也可通过独立的子代理供应商开关选择
-`official`/`wlb`/`supergpt`。选择器选中的 `gpt-*` 模型名原样传给
+开关。已识别的原生 `gpt-*` 子代理固定使用官方 Codex 后端。第三方主代理请求把选择器中的模型名原样传给
 WLB 或 SuperGPT，新增模型无需修改本地名单，实际可用性取决于上游及 API key 分组支持。全局设置不绑定
 线程，从下一次非子代理的原生 GPT 请求起对所有任务共享；同一任务中途切换服务商可能带来
 历史上下文兼容风险。WLB 的旧命名空间 slug 仍保留给旧目录或直接请求
@@ -41,8 +40,7 @@ clean EOF，未发出响应头的请求返回 503。可用 `MODEL_ROUTER_SHUTDOW
 
 ```
 Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.mjs
-    ├─ 已识别的 GPT 子代理 + subagent official → ChatGPT Codex 后端（透传 Codex 身份验证）
-    ├─ 已识别的 GPT 子代理 + subagent wlb/supergpt → 对应第三方服务商
+    ├─ 已识别的 GPT 子代理或含加密协作内容的原生 GPT 请求 → ChatGPT Codex 后端
     ├─ GPT 主代理 + route auto     → 按额度选择 WLB → 官方 GPT → SuperGPT
     ├─ GPT 主代理 + route official → ChatGPT Codex 后端（透传 Codex 身份验证）
     ├─ GPT 主代理 + route wlb      → WLB Relay（注入 WLB_API_KEY）
@@ -73,16 +71,15 @@ Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.
   同一请求至多尝试三家、每家一次，只有明确额度失败且尚未输出时才继续降级，SuperGPT 为终点。
   自动模式的官方错误体限读 64 KiB；超限明确返回 502 且不继续降级，限内的原生非额度错误保留原始字节。
   查询失败时保留已有档位；首次无法可靠判断则返回 503，并写入脱敏的 `auto-route unavailable`
-  日志（含模型、是否子代理和错误链），不凭网络、认证或普通限流错误猜测额度。
-  子代理可用 `route subagent auto` 按官方 GPT → SuperGPT 自动切换，阈值与主代理一致；WLB 不进入子代理自动循环。`codex-auto-review` 特殊模型继续使用官方。
-- **GPT 子代理**：已识别的原生 `gpt-*` 子代理默认走官方，普通请求和压缩请求
-  共用规则，且不读取主代理的全局路由状态。可运行 `route subagent official|wlb|supergpt|auto|status`
-  独立切换，选择对所有任务的后续子代理请求共享。供应商未启用、缺少凭据或子代理路由状态
-  损坏时请求失败关闭。子代理上游错误直接返回，不触发 WLB 自动回退，也不改写主代理路由。
-  识别复用 `x-openai-subagent`、有效的 `x-codex-parent-thread-id`，或线程 rollout 的
-  `source.subagent.thread_spawn`；明确的 `false`/`0` 子代理头不作为证据。rollout 缺失
-  或首行未写完时会在下次请求重试；没有可识别证据的请求仍按主代理请求遵循全局开关。
-  此规则只适用于原生 `gpt-*`，显式 `wlb-relay/*` 路由继续遵循原命名空间。
+  日志（含模型和错误链），不凭网络、认证或普通限流错误猜测额度。
+  `codex-auto-review` 模型使用官方后端。
+- **GPT 子代理**。普通和压缩请求都通过 `x-openai-subagent`、有效的 `x-codex-parent-thread-id`
+  或 rollout 的 `source.subagent.thread_spawn` 识别子代理。明确的 `false`/`0` 子代理头不作为证据，
+  rollout 缺失或首行未写完时会在下次请求重试。识别到的原生 GPT 子代理固定走官方。
+  即使缺少子代理标记，原生 GPT 请求含有加密协作内容时也只走官方。
+  已识别的 Codex 子代理显式指定第三方模型，或第三方模型请求携带这类内容时，Router 在本地拒绝请求。
+  其余普通 GPT 主代理请求仍遵循全局开关。旧 `subagent-route.json` 可以留在原处，Router 会忽略它。
+  `route subagent status` 报告固定官方，旧的子代理设置命令会返回退役错误。
 - **旧命名空间路由**：WLB 的 `wlb-relay/gpt-5.6-sol`、`terra`、`luna` 与官方
   GPT slug 一一对应，但不进入官方选择器。
 - **官方模型列表**：`/models` 和 `/v1/models` 复用原生转发并保留查询参数及官方
@@ -95,11 +92,8 @@ Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.
   为取消或 `0`；原生 GPT-5.6 请求会移除旧兼容字段 `prompt_cache_retention`，保留
   `prompt_cache_options`。SSE 支持多行 `data:` 和 CR/LF/CRLF 换行；单事件解析缓存
   上限为 8 MiB，超限时仍原样透传，仅跳过该事件的用量统计。
-- **第三方协作载荷**：第三方路由必须解析原生加密协作载荷时，
-  会按原顺序最多 4 路并发；解密结果保存在进程内 LRU 缓存，逻辑 TTL 为 24 小时，
-  最多 512 条或 8 MiB。路由器估算第三方输入 Token 时不会把不会发送给模型的
-  `encrypted_content` 密文计入提示词大小。切回原生 GPT 时，没有原生加密上下文的
-  第三方 reasoning 会被丢弃，不会作为未持久化的 `rs_*` item 继续回放。
+- **历史回放**。切回原生 GPT 时，没有原生加密上下文的第三方 reasoning 会被丢弃，
+  避免引用未持久化的 `rs_*` item。
 - **压缩历史**：第三方摘要必须完整且非空；HTTP 200 中的失败、不完整或空摘要
   返回 502，不生成替换历史，避免丢失续接上下文。省略 status 的有效摘要仍兼容。
   部分中转即使 `stream=false` 也返回事件流：压缩响应先按 JSON 解析，失败后按
@@ -109,7 +103,7 @@ Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.
   中的 capability。普通及压缩请求的第三方上游错误体最多读取 64 KiB，返回前会遮盖 Bearer、token、
   key、secret、caller capability、查询参数和控制字符；可解析的 quoted JSON 字段仍保留
   合法的 JSON 结构。请求正文超限后会停止缓存、排空余流，并允许客户端断开信号
-  终止读取；协作载荷 relay 和 compact 响应分别最多缓冲 4 MiB 与 32 MiB。
+  终止读取。compact 响应最多缓冲 32 MiB。
 - **凭据文件**：持久化密钥只从普通文件读取，符号链接和目录会被忽略。Windows
   写入时会用仅包含当前用户 `FullControl` 的非继承 DACL 替换旧 ACL。
 - **代理**：默认通过 `http://127.0.0.1:7897` 转发官方请求，不预先探测端口是否监听。
@@ -130,12 +124,11 @@ Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.
 .\codex-router.ps1 provider-key wlb-relay set        # 使用 WLB 时再配置
 .\codex-router.ps1 provider-key supergpt-relay set   # 使用 SuperGPT 时再配置
 .\codex-router.ps1 route official             # 全局：GPT 主代理请求走官方（默认）
-.\codex-router.ps1 route wlb                  # 全局：GPT 主代理请求走 WLB；子代理供应商另行设置
+.\codex-router.ps1 route wlb                  # 全局：GPT 主代理请求走 WLB
 .\codex-router.ps1 route supergpt             # 全局：GPT 主代理请求走 SuperGPT
 .\codex-router.ps1 route auto                 # 主代理：按额度自动选择并在恢复后回升
 .\codex-router.ps1 route status               # 查看当前 GPT 路由
-.\codex-router.ps1 route subagent wlb         # 子代理请求走 WLB（独立于主代理）
-.\codex-router.ps1 route subagent status      # 查看子代理供应商
+.\codex-router.ps1 route subagent status      # 只读，显示固定官方
 .\codex-router.ps1 enable
 .\codex-router.ps1 start
 .\codex-router.ps1 disable
@@ -145,9 +138,9 @@ Codex ──(官方模型目录 + config.toml: openai_base_url)──▶ router.
 
 POSIX：`bin/install`（兼容入口 `install.sh`）、`bin/provider-key`、`bin/enable`、`bin/disable`、
 `bin/uninstall`、`bin/start`。路由切换使用
-`bin/model-router codex route official|wlb|supergpt|auto|status`；子代理使用
-`bin/model-router codex route subagent official|wlb|supergpt|auto|status`；状态检查使用
-`bin/model-router codex status`。这些命令只读取或更新本地状态，不会请求上游服务；
+`bin/model-router codex route official|wlb|supergpt|auto|status`。使用
+`bin/model-router codex route subagent status` 查看子代理状态，使用
+`bin/model-router codex status` 检查整体状态。这些命令只读取或更新本地状态，不会请求上游服务；
 官方模式的状态检查不依赖静态 8 模型目录。返回码为 0 表示已就绪，1 表示需要处理，
 2 表示参数错误；只有总状态命令支持 `--json`，即 `status --json`。`route status`
 为只读文本查询，不接受 `--json`。自动模式下 `status --json` 的 `gptRoute.mode` 为
@@ -212,53 +205,23 @@ python -m pip install -r mimo-token-monitor\requirements.txt
 WLB / SuperGPT 使用 Router 的受保护供应商存储。完整说明见 [监控器 README](mimo-token-monitor/README.md)。
 旧独立仓库 [DKalien/-u5t-f0r-funny-v1BecOdin9](https://github.com/DKalien/-u5t-f0r-funny-v1BecOdin9) 保留最终源码和开发历史备份；后续开发仅在本仓库进行。
 
-## Pi 接入
+## 从旧版 Pi 路由恢复直连
 
-Pi（pi.dev）的内置 OpenAI provider 可以复用同一台路由器：Pi 保留自己的官方模型列表、
-登录方式和 thinking 设置，`~/.pi/agent/models.json` 只把 OpenAI 的 `baseUrl` 指向路由器的
-`/_codex-router/<caller-secret>/pi/v1` 命名空间，后台再按 Pi 自己的路由状态转发到官方、
-WLB 或 SuperGPT。不新增网关层，也不复制 Pi 的模型目录。
-
-- **官方上游分离**：Codex 命名空间去 ChatGPT Codex 后端，`/pi/v1` 命名空间去
-  OpenAI Responses API（默认 `https://api.openai.com/v1`，可用 `PI_NATIVE_BASE_URL` 覆盖）。
-  两个客户端的请求和路由状态互不影响。
-- **独立路由状态**：`~/.codex/codex-router/pi-route.json`，与 `route`、`route subagent`
-  完全独立；显式 `wlb-relay/*` 等旧命名空间 slug 在 Pi 下保持原语义。
-- **凭据归 Pi 管**：登录、token 刷新和 `auth.json` 全部由 Pi 自己处理；路由器不写
-  `auth.json`、不做 OAuth、不记录任何凭据。ChatGPT 订阅登录的 token 与 `sk-` API key
-  行为不同：Pi 直连时会省略 `prompt_cache_retention`、`prompt_cache_options`、
-  `max_output_tokens`、`temperature`，路由器对非 `sk-` token 维持同一契约。
-  Pi 发出的 `configuration_update` input item（thinking 级别切换）会被订阅共享拒绝
-  （`subscription_sharing_unsupported_capability`），路由器对非 `sk-` token 及第三方
-  路由一律将其折回 `reasoning.effort`（与 Pi 在 ChatGPT 登录下的行为一致）；
-  `sk-` API key 直连官方时原样保留。
-
-用法（先完成 `install` 并确保路由器服务在运行；`pi enable` 需要已生成的 caller secret）：
+Pi 接入已退役。新安装直接在 Pi 中选择供应商。曾通过 Router 使用 Pi 的用户可在原 Router checkout 运行以下命令：
 
 ```powershell
-.\codex-router.ps1 pi enable          # 合并写入 models.json 的 providers.openai.baseUrl
-.\codex-router.ps1 route pi official  # Pi 的 GPT 请求走官方（默认）
-.\codex-router.ps1 route pi wlb       # Pi 的 GPT 请求走 WLB；supergpt 同理
-.\codex-router.ps1 route pi status
-.\codex-router.ps1 status             # 同时显示 Pi models.json 与 Pi 路由
-.\codex-router.ps1 pi disable         # 恢复 Pi 默认 OpenAI 端点
+.\codex-router.ps1 pi status    # 检查 Pi 是否仍指向旧 Router 端点
+.\codex-router.ps1 pi disable   # 若仍由 Router 管理，移除该端点
 ```
 
-POSIX：`bin/model-router codex pi enable|disable|status`；路由切换使用
-`bin/model-router codex route pi official|wlb|supergpt|status`。`pi enable` 只改写
-`providers.openai.baseUrl`，拒绝覆盖用户自有 `baseUrl`，其余 provider、`modelOverrides`
-与密钥原样保留；`pi disable` 只删除自己写入的字段，文件清空后删除。写入后的
-`models.json` 会收紧为仅当前用户可读。`PI_CODING_AGENT_DIR` 可覆盖 Pi 的 agent 目录
-（默认 `~/.pi/agent`）。
+POSIX 使用 `bin/model-router codex pi status` 和 `bin/model-router codex pi disable`。
+`pi disable` 仅移除 `models.json` 中指向本 Router 的 `providers.openai.baseUrl` 。移除最后一个覆盖项后，若文件仍有 `$schema` 等顶层字段，恢复命令会保留 Pi 要求的空 `providers` 对象。
+自定义端点、其他供应商、模型设置和 Pi 登录信息均可继续使用。自定义 Pi 数据目录的用户需使用原有 `PI_CODING_AGENT_DIR`。
+Pi 下次正常启动时读取恢复后的配置，无需重新安装或登录。
 
-第一阶段的限制：
-
-- Pi 路由不支持 `auto`：现有额度查询接口面向 Codex 身份，不能拿来为 Pi 的
-  OpenAI 凭据做自动降级决策。
-- Pi 侧没有 Codex 的子代理识别语义，扩展/子进程发起的请求均按主路由处理。
-- WLB 明确额度耗尽时同样回退官方，但只改写 Pi 自己的路由状态。
-- 第三方是否支持 Pi 选中的模型及其工具/推理能力由上游决定；同一任务中途切换
-  服务商同样有历史上下文兼容风险。
+旧 `pi enable` 和 Pi 供应商切换命令返回退役错误。升级后的 Router 对已通过 caller 认证的 `/pi` 和 `/pi/*`
+返回 HTTP 410（`pi_route_retired`），请求在本地结束。总状态与悬浮窗托盘只提供 Codex 路由。
+已安装的源码版可在空闲时从原 checkout 运行 `node src/service.mjs restart` 加载变更，悬浮窗可在方便时重新打开。
 
 ## 第三方协议兼容
 
@@ -267,11 +230,12 @@ POSIX：`bin/model-router codex pi enable|disable|status`；路由切换使用
 普通成功 JSON/SSE 响应默认按原字节传递，用量统计只观察。
 
 WLB / SuperGPT 的供应商片段通过 `compatibility` 显式保留已有的孤立工具结果折算、
-`client_metadata` 删除、协作 payload 转接、流式摘要压缩与错误翻译。每项可独立设为
+`client_metadata` 删除、流式摘要压缩与错误翻译。每项可独立设为
 `false`，缺省均为关闭。当前两家的原生 compact 能力尚待验证，继续使用摘要路径。
 Router 自有 `kcr1:` 摘要继续恢复为可读历史，未知供应商 compaction 原样保留。
 
 自定义 `MODEL_ROUTER_REGISTRY` / `CODEX_ROUTER_REGISTRY` 需要按上游实际需求补入兼容项。
+旧的 `compatibility.relayAgentPayloads` 布尔值会在加载时忽略，原配置文件可以保留。
 依赖旧行为的配置可参考 `config/wlb/wlb.json` 或 `config/supergpt/supergpt.json` 迁移。
 旧空消息过滤已移除。零输入 Token 补偿默认关闭，只有供应商显式配置
 `compatibility.estimateZeroInputTokens=true` 才启用，环境变量
@@ -292,10 +256,10 @@ keyless 表示回环目标无需真实密钥，实际参数能力需按上游版
 - 迁移旧目录：若仍配置了本安装维护的 `model_catalog_json`，重新执行
   `.\codex-router.ps1 enable`（POSIX：`bin/enable`），再完全重启 Codex。旧目录文件
   不会自动删除；用户自有目录配置仍会拒绝覆盖。
-- 切换 GPT 路由：运行 `route official`、`route wlb` 或 `route supergpt`；设置从下一次非子代理的原生 GPT 请求生效，
-  对所有任务共享且无需重启。子代理供应商使用独立的 `route subagent official|wlb|supergpt|auto|status` 开关，
-  默认官方，同样无需重启；同一任务中途
-  切换服务商可能带来历史上下文兼容风险。
+- 切换 GPT 主代理路由可使用 `route official|wlb|supergpt|auto`，设置从下一次普通主代理请求生效。
+  同一任务中途切换服务商可能带来历史上下文兼容风险。
+- 从源码升级到本次子代理路由变更后，请在可以中断服务时从已安装的 checkout 运行
+  `node src/service.mjs restart`。若使用悬浮窗，下次重新打开时托盘会加载更新后的菜单。
 - 服务商协议只接受 `openai-responses`，旧网关协作转换已删除。自定义注册表遗漏
   `protocol` 时，仅在上游原生支持 Responses API 的前提下补入该字段；旧 Chat/Anthropic
   协议配置需要迁移至兼容的 Responses 服务，不能只改协议名。
@@ -313,7 +277,7 @@ keyless 表示回环目标无需真实密钥，实际参数能力需按上游版
   设置等待时间（0 至 30000 毫秒，非整数或越界值默认 0）。客户端取消会终止等待；
   路由器关闭后不会再向官方重发。这是路由器内的切换等待，Codex 客户端自身的重连
   间隔保持原设置。修改源码后需重启路由服务才能启用新行为。
-- 响应流及错误体、压缩、协作 relay 的缓冲读取默认允许 300 秒无数据；可用
+- 响应流及错误体、压缩响应的缓冲读取默认允许 300 秒无数据；可用
   `CODEX_ROUTER_STREAM_IDLE_TIMEOUT_MS` 调整（10 毫秒至 15 分钟）。持续有数据会重新计时。
 
 ## 分支

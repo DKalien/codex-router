@@ -22,7 +22,6 @@
       "compatibility": {
         "orphanToolOutputs": true,
         "omitClientMetadata": true,
-        "relayAgentPayloads": true,
         "summarizeCompaction": true,
         "translateErrors": true
       }

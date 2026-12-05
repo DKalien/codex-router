@@ -176,13 +176,15 @@ function loadRegistry() {
       if (provider.compatibility !== undefined) {
         const compatibility = provider.compatibility;
         const flags = new Set([
-          "orphanToolOutputs", "omitClientMetadata", "relayAgentPayloads",
+          "orphanToolOutputs", "omitClientMetadata",
           "summarizeCompaction", "estimateZeroInputTokens", "translateErrors",
           "omitReasoningParameters",
         ]);
         if (!compatibility || typeof compatibility !== "object" || Array.isArray(compatibility)) {
           fail(`provider ${provider.id} has an invalid compatibility object`);
         }
+        // Older private registries may still request the retired collaboration relay.
+        if (typeof compatibility.relayAgentPayloads === "boolean") delete compatibility.relayAgentPayloads;
         for (const [name, value] of Object.entries(compatibility)) {
           if (!flags.has(name) || typeof value !== "boolean") {
             fail(`provider ${provider.id} has an invalid compatibility.${name}`);

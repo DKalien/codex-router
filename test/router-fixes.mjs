@@ -138,7 +138,6 @@ test("Keyless 回环请求默认透明保留推理参数，严格上游可显式
   const cases = [
     { endpoint: "responses", kind: "json_response" },
     { endpoint: "responses", kind: "sse_response" },
-    { endpoint: "responses", kind: "json_response", pi: true },
     { endpoint: "responses/compact", kind: "compact_response", compact: true },
     { endpoint: "responses", kind: "compact_sse_response", compact: true, trigger: true },
   ];
@@ -159,7 +158,7 @@ test("Keyless 回环请求默认透明保留推理参数，严格上游可显式
       }));
       const router = await startRouter({
         MODEL_ROUTER_REGISTRY: registryPath,
-        CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${port}/v1`, PI_NATIVE_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${port}/v1`,
         CODEX_ROUTER_SESSIONS_PATH: "", CODEX_ROUTER_SESSION_INDEX: "",
       });
       try {
@@ -172,7 +171,7 @@ test("Keyless 回环请求默认透明保留推理参数，严格上游可显式
             const kind = summary ? "summary" : mode.kind;
             const query = `?fixture=keyless&reply=${kind}`;
             const before = received.length;
-            const response = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/${mode.pi ? "pi/v1" : "v1"}/${mode.endpoint}${query}`, {
+            const response = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/v1/${mode.endpoint}${query}`, {
               method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer official-fixture", "ChatGPT-Account-Id": "private-fixture" },
               body: JSON.stringify(payload),
             });
@@ -253,58 +252,52 @@ test("透明转发 A/B：两家供应商的普通与原生压缩请求保持 JSO
   });
   try {
     for (const provider of ["wlb", "supergpt"]) {
-      for (const state of ["gpt-route.json", "subagent-route.json", "pi-route.json"]) {
-        writeFileSync(path.join(router.stateDir, state), JSON.stringify({ version: 1, route: provider }));
-      }
-      for (const client of ["main", "subagent", "pi"]) {
-        for (const kind of ["json_response", "sse_response", "compact_response", "compact_sse_response"]) {
-          responseKind = kind;
-          const payload = structuredClone(fixture.request);
-          payload.instructions = "public fixture ".repeat(500);
-          payload.stream = kind.includes("sse");
-          if (kind === "compact_sse_response") payload.input.push({ type: "compaction_trigger" });
-          const endpoint = kind === "compact_response" ? "responses/compact" : "responses";
-          const suffix = `${endpoint}?fixture=one%20two&repeat=a&repeat=b`;
-          const protocolHeaders = {
-            Accept: payload.stream ? "text/event-stream" : "application/json",
-            "OpenAI-Beta": "responses=fixture", "User-Agent": "fixture-client/1",
-            "X-Client-Request-Id": "fixture-request", "Idempotency-Key": "fixture-idempotency",
-          };
-          const direct = await fetch(`http://127.0.0.1:${port}/v1/${suffix}`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer test-${provider}-key`, ...protocolHeaders },
-            body: JSON.stringify(payload),
-          });
-          const expectedResponse = Buffer.from(await direct.arrayBuffer());
-          const directRequest = received.at(-1);
-          const namespace = client === "pi" ? "pi/v1" : "v1";
-          const routed = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/${namespace}/${suffix}`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json", Authorization: "Bearer test-official-key",
-              "ChatGPT-Account-Id": "private-account-fixture", Cookie: "private-cookie-fixture",
-              "OpenAI-Organization": "private-organization-fixture", "OpenAI-Project": "private-project-fixture",
-              "X-Codex-Installation-Id": "private-installation-fixture",
-              ...(client === "subagent" ? { "X-OpenAI-Subagent": "true" } : {}),
-              ...protocolHeaders,
-            },
-            body: JSON.stringify(payload),
-          });
-          const actualResponse = Buffer.from(await routed.arrayBuffer());
-          const actual = received.at(-1);
-          const label = `${provider}/${client}/${kind}`;
-          assert.equal(routed.status, 200, `${label}: ${actualResponse}`);
-          assert.equal(actual.url, directRequest.url, label);
-          assert.deepEqual(actual.body, directRequest.body, label);
-          for (const name of ["authorization", ...Object.keys(protocolHeaders).map((key) => key.toLowerCase())]) {
-            assert.equal(actual.headers[name], directRequest.headers[name], `${label}/${name}`);
-          }
-          for (const name of ["chatgpt-account-id", "cookie", "openai-organization", "openai-project", "x-codex-installation-id", "x-openai-subagent"]) {
-            assert.equal(actual.headers[name], undefined, `${label}/${name}`);
-          }
-          assert.deepEqual(actualResponse, expectedResponse, label);
-          assert.equal(routed.headers.get("x-fixture-response"), "preserved");
+      writeFileSync(path.join(router.stateDir, "gpt-route.json"), JSON.stringify({ version: 1, route: provider }));
+      for (const kind of ["json_response", "sse_response", "compact_response", "compact_sse_response"]) {
+        responseKind = kind;
+        const payload = structuredClone(fixture.request);
+        payload.instructions = "public fixture ".repeat(500);
+        payload.stream = kind.includes("sse");
+        if (kind === "compact_sse_response") payload.input.push({ type: "compaction_trigger" });
+        const endpoint = kind === "compact_response" ? "responses/compact" : "responses";
+        const suffix = `${endpoint}?fixture=one%20two&repeat=a&repeat=b`;
+        const protocolHeaders = {
+          Accept: payload.stream ? "text/event-stream" : "application/json",
+          "OpenAI-Beta": "responses=fixture", "User-Agent": "fixture-client/1",
+          "X-Client-Request-Id": "fixture-request", "Idempotency-Key": "fixture-idempotency",
+        };
+        const direct = await fetch(`http://127.0.0.1:${port}/v1/${suffix}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer test-${provider}-key`, ...protocolHeaders },
+          body: JSON.stringify(payload),
+        });
+        const expectedResponse = Buffer.from(await direct.arrayBuffer());
+        const directRequest = received.at(-1);
+        const routed = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/v1/${suffix}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json", Authorization: "Bearer test-official-key",
+            "ChatGPT-Account-Id": "private-account-fixture", Cookie: "private-cookie-fixture",
+            "OpenAI-Organization": "private-organization-fixture", "OpenAI-Project": "private-project-fixture",
+            "X-Codex-Installation-Id": "private-installation-fixture",
+            ...protocolHeaders,
+          },
+          body: JSON.stringify(payload),
+        });
+        const actualResponse = Buffer.from(await routed.arrayBuffer());
+        const actual = received.at(-1);
+        const label = `${provider}/${kind}`;
+        assert.equal(routed.status, 200, `${label}: ${actualResponse}`);
+        assert.equal(actual.url, directRequest.url, label);
+        assert.deepEqual(actual.body, directRequest.body, label);
+        for (const name of ["authorization", ...Object.keys(protocolHeaders).map((key) => key.toLowerCase())]) {
+          assert.equal(actual.headers[name], directRequest.headers[name], `${label}/${name}`);
         }
+        for (const name of ["chatgpt-account-id", "cookie", "openai-organization", "openai-project", "x-codex-installation-id", "x-openai-subagent"]) {
+          assert.equal(actual.headers[name], undefined, `${label}/${name}`);
+        }
+        assert.deepEqual(actualResponse, expectedResponse, label);
+        assert.equal(routed.headers.get("x-fixture-response"), "preserved");
       }
     }
   } finally {
@@ -349,7 +342,7 @@ test("透明转发：未知压缩历史保持原样，Router 自产摘要按标�
   } finally { await router.close(); await close(upstream); }
 });
 
-test("跨供应商连续历史：工具关联、reasoning、独立子代理与自产摘要回放", async () => {
+test("跨供应商连续历史：工具关联、reasoning、官方子代理与自产摘要回放", async () => {
   const received = [];
   const nativeReasoning = {
     type: "reasoning", encrypted_content: "gAAAAABpublic-native-shape-fixture", summary: [],
@@ -430,8 +423,7 @@ test("跨供应商连续历史：工具关联、reasoning、独立子代理与�
     assert.equal((await send("supergpt", history)).status, 200);
     assert.deepEqual(received.at(-1).body.input, routedHistory);
     writeFileSync(path.join(router.stateDir, "subagent-route.json"), JSON.stringify({ version: 1, route: "wlb" }));
-    assert.equal((await send("wlb", history, true)).status, 200);
-    assert.deepEqual(received.at(-1).body.input, routedHistory);
+    assert.equal((await send("official", history, true)).status, 400, "the official upstream validates the orphan");
     assert.equal(JSON.parse(readFileSync(path.join(router.stateDir, "gpt-route.json"))).route, "supergpt");
 
     setMain("official");
@@ -539,7 +531,7 @@ test("透明转发：兼容项独立启停，错误保留结构并脱敏，零�
   });
   const port = await listen(upstream);
   const directory = mkdtempSync(path.join(os.tmpdir(), "codex-router-compatibility-"));
-  const flags = ["orphanToolOutputs", "omitClientMetadata", "relayAgentPayloads", "summarizeCompaction", "estimateZeroInputTokens", "translateErrors", "omitReasoningParameters"];
+  const flags = ["orphanToolOutputs", "omitClientMetadata", "summarizeCompaction", "estimateZeroInputTokens", "translateErrors", "omitReasoningParameters"];
   const disabled = Object.fromEntries(flags.map((name) => [name, false]));
   try {
     for (const flag of [...flags, "disabled", "estimate-kill-switch"]) {
@@ -572,9 +564,6 @@ test("透明转发：兼容项独立启停，错误保留结构并脱敏，零�
           if (compatibility.omitReasoningParameters) {
             delete expected.reasoning;
             delete expected.reasoning_effort;
-          }
-          if (compatibility.relayAgentPayloads) {
-            expected.input[8].content[1] = { type: "input_text", text: "provider collaboration fixture" };
           }
           assert.deepEqual(received.at(-1).body, expected, `${provider}/${flag}`);
           assert.equal(result.usage.input_tokens > 0, flag === "estimateZeroInputTokens", flag);
@@ -920,13 +909,15 @@ test("透明转发：注册表验证兼容项名称与 boolean 类型", () => {
   try {
     for (const [compatibility, valid] of [
       [undefined, true], [{}, true], [{ orphanToolOutputs: true, translateErrors: false }, true],
+      [{ relayAgentPayloads: true }, true], [{ relayAgentPayloads: false }, true], [{ relayAgentPayloads: "true" }, false],
       [{ omitReasoningParameters: true }, true], [{ omitReasoningParameters: false }, true],
       [null, false], [[], false], [true, false], [{ orphanToolOutputs: "true" }, false],
       [{ omitReasoningParameters: "true" }, false], [{ omitReasoningParameters: null }, false], [{ omitReasoningParameters: 1 }, false],
       [{ estimateZeroInputTokens: 1 }, false], [{ unknownFlag: true }, false],
     ]) {
       const registryPath = writeCompatibilityRegistry(directory, compatibility);
-      const result = spawnSync(process.execPath, ["--input-type=module", "-e", "await import('./src/model-registry.mjs')"], {
+      const check = "import { PROVIDERS } from './src/model-registry.mjs'; for (const p of PROVIDERS.values()) if (Object.hasOwn(p.compatibility ?? {}, 'relayAgentPayloads')) throw Error('retired flag still present')";
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", check], {
         cwd: root, encoding: "utf8", windowsHide: true,
         env: { ...process.env, MODEL_ROUTER_REGISTRY: registryPath },
       });
@@ -936,7 +927,7 @@ test("透明转发：注册表验证兼容项名称与 boolean 类型", () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("原生 GPT 主代理和子代理分别遵循各自供应商路由，旧命名空间和错误边界保持不变", async () => {
+test("原生 GPT 子代理固定官方，主代理路由、模型目录和错误边界保持不变", async () => {
   const received = [];
   const receivedUrls = [];
   const catalog = { models: [{ slug: "gpt-new-model", context_window: 123456, future_capability: true }] };
@@ -1011,10 +1002,20 @@ test("原生 GPT 主代理和子代理分别遵循各自供应商路由，旧命
     assert.equal((await request("gpt-new-model", "responses/compact")).status, 200);
     assert.equal(received.at(-1).provider, "wlb");
     assert.equal(received.at(-1).model, "gpt-new-model");
-    assert.equal(cli("subagent", "wlb").status, 0);
+    const legacyPath = path.join(router.stateDir, "subagent-route.json");
+    const legacyState = JSON.stringify({ version: 1, route: "wlb", revision: "legacy-fixture" });
+    writeFileSync(legacyPath, legacyState);
+    const childStatus = cli("subagent", "status");
+    assert.equal(childStatus.status, 0, childStatus.stderr);
+    assert.match(childStatus.stdout, /official/);
+    for (const choice of ["official", "wlb", "supergpt", "auto"]) {
+      const result = cli("subagent", choice);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /退役|retired/i);
+    }
+    assert.equal(readFileSync(legacyPath, "utf8"), legacyState);
     assert.equal((await request("gpt-new-model", "responses", { "x-openai-subagent": "true" })).status, 200);
-    assert.equal(received.at(-1).provider, "wlb");
-    assert.equal(cli("subagent", "official").status, 0);
+    assert.equal(received.at(-1).provider, "official");
     const compactV2Input = [{ role: "user", content: "你好" }, { type: "compaction_trigger" }];
     const endpoints = [["responses", undefined], ["responses/compact", undefined], ["responses", compactV2Input]];
     const parentId = "00000000-0000-4000-8000-000000000001";
@@ -1080,10 +1081,15 @@ test("原生 GPT 主代理和子代理分别遵循各自供应商路由，旧命
     assert.equal(cli("official").status, 0);
     assert.equal((await request("gpt-unregistered")).status, 200);
     assert.equal(received.at(-1).provider, "official");
-    assert.equal((await request("wlb-relay/gpt-5.6-sol", "responses", markers[0])).status, 200);
+    assert.equal((await request("wlb-relay/gpt-5.6-sol")).status, 200);
     assert.equal(received.at(-1).provider, "wlb");
+    const beforeExplicitChild = received.length;
+    const explicitChild = await request("wlb-relay/gpt-5.6-sol", "responses", markers[0]);
+    assert.equal(explicitChild.status, 409);
+    assert.equal(explicitChild.body.error.type, "official_route_required");
+    assert.equal(received.length, beforeExplicitChild);
     assert.equal(cli("invalid").status, 2);
-    assert.equal(cli("subagent", "invalid").status, 2);
+    assert.notEqual(cli("subagent", "invalid").status, 0);
     assert.match(cli("status").stdout, /official/);
   } finally {
     await router.close();
@@ -1092,169 +1098,49 @@ test("原生 GPT 主代理和子代理分别遵循各自供应商路由，旧命
   }
 });
 
-test("Pi 命名空间使用独立路由状态与官方上游，并保持 ChatGPT token 字段契约", async () => {
-  const received = [];
-  const upstream = (name) => http.createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const raw = Buffer.concat(chunks).toString("utf8");
-    received.push({
-      name,
-      url: request.url,
-      authorization: request.headers.authorization,
-      body: raw ? JSON.parse(raw) : null,
-    });
-    if (name === "wlb" && raw.includes("gpt-exhausted")) {
-      response.writeHead(429, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: { type: "usage_limit_reached", message: "quota exhausted for this key" } }));
-      return;
-    }
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(request.method === "GET"
-      ? { object: "list", data: [{ id: "gpt-6-pi" }] }
-      : {
-          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
-          usage: { input_tokens: 3, output_tokens: 1 },
-        }));
+test("退役的 Pi 入口先校验本地身份，所有方法与子路径均在本地返回 410", async () => {
+  let upstreamCalls = 0;
+  const upstream = http.createServer((request, response) => {
+    upstreamCalls++;
+    request.resume();
+    response.writeHead(500);
+    response.end();
   });
-  const piOfficial = upstream("pi-official");
-  const codexOfficial = upstream("codex-official");
-  const wlb = upstream("wlb");
-  const piPort = await listen(piOfficial);
-  const codexPort = await listen(codexOfficial);
-  const wlbPort = await listen(wlb);
+  const base = `http://127.0.0.1:${await listen(upstream)}`;
   const router = await startRouter({
-    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${codexPort}/backend-api/codex`,
-    PI_NATIVE_BASE_URL: `http://127.0.0.1:${piPort}/v1`,
-    WLB_BASE_URL: `http://127.0.0.1:${wlbPort}`,
-    WLB_API_KEY: "test-wlb-key",
-    CODEX_ROUTER_SESSIONS_PATH: "",
-    CODEX_ROUTER_SESSION_INDEX: "",
+    CODEX_NATIVE_BASE_URL: base, PI_NATIVE_BASE_URL: base, CODEX_ROUTER_GPT_USAGE_URL: base + "/quota",
+    WLB_BASE_URL: base, WLB_API_KEY: "test-wlb-key", SUPERGPT_BASE_URL: base, SUPERGPT_API_KEY: "test-supergpt-key",
   });
-  const cli = (...args) =>
-    spawnSync(process.execPath, [path.join(root, "src/gpt-route.mjs"), ...args], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CODEX_HOME: router.stateDir,
-        MODEL_ROUTER_STATE_DIR: router.stateDir,
-        WLB_API_KEY: "test-wlb-key",
-      },
-    });
-  const request = async (model, { pi = true, headers = {}, fields = {} } = {}) => {
-    const response = await fetch(
-      `http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/${pi ? "pi/" : ""}v1/responses`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer test-credential", ...headers },
-        body: JSON.stringify({
-          model,
-          input: [{ role: "user", content: "hi" }],
-          stream: false,
-          ...fields,
-        }),
-      },
-    );
-    return { status: response.status, body: await response.json() };
-  };
   try {
-    // 默认官方：Pi 的官方请求去 OpenAI 官方上游，而不是 Codex 后端。
-    assert.match(cli("pi", "status").stdout, /official/);
-    assert.equal((await request("gpt-6-pi")).status, 200);
-    assert.deepEqual(
-      { name: received.at(-1).name, url: received.at(-1).url, authorization: received.at(-1).authorization },
-      { name: "pi-official", url: "/v1/responses", authorization: "Bearer test-credential" },
-    );
-    // 同一个模型名从 Codex 命名空间进来仍去 Codex 后端，两个客户端互不影响。
-    assert.equal((await request("gpt-6-pi", { pi: false })).status, 200);
-    assert.equal(received.at(-1).name, "codex-official");
-    assert.equal(received.at(-1).url, "/backend-api/codex/responses");
-    // Pi 的 /models 也只透传到 Pi 的官方上游。
-    const models = await fetch(
-      `http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/pi/v1/models`,
-      { headers: { Authorization: "Bearer test-credential" } },
-    );
-    assert.equal(models.status, 200);
-    assert.equal(received.at(-1).name, "pi-official");
-    assert.equal(received.at(-1).url, "/v1/models");
-    // Pi 路由状态独立：切到 WLB 后 Codex 的全局路由保持不变。
-    assert.equal(cli("pi", "wlb").status, 0);
-    assert.equal((await request("gpt-6-pi")).status, 200);
-    assert.equal(received.at(-1).name, "wlb");
-    assert.equal(received.at(-1).body.model, "gpt-6-pi");
-    assert.equal(received.at(-1).authorization, "Bearer test-wlb-key");
-    assert.equal((await request("gpt-6-pi", { pi: false })).status, 200);
-    assert.equal(received.at(-1).name, "codex-official");
-    // Codex 的全局开关同样不改变 Pi 的路由。
-    assert.equal(cli("wlb").status, 0);
-    assert.equal((await request("gpt-6-pi", { pi: false })).status, 200);
-    assert.equal(received.at(-1).name, "wlb");
-    assert.equal(cli("pi", "official").status, 0);
-    assert.equal((await request("gpt-6-pi")).status, 200);
-    assert.equal(received.at(-1).name, "pi-official");
-    // 显式命名空间 slug 在 Pi 下保持原语义。
-    assert.equal((await request("wlb-relay/gpt-5.6-sol")).status, 200);
-    assert.equal(received.at(-1).name, "wlb");
-    assert.equal(received.at(-1).body.model, "gpt-5.6-sol");
-    // ChatGPT token 会丢弃订阅不接受的字段，API key 保持完整字段。
-    const fields = {
-      prompt_cache_retention: "24h",
-      prompt_cache_options: { mode: "explicit" },
-      max_output_tokens: 512,
-      temperature: 0.4,
-    };
-    assert.equal((await request("gpt-6-pi", { headers: { Authorization: "Bearer oauth-token" }, fields })).status, 200);
-    const oauthBody = received.at(-1).body;
-    assert.equal(received.at(-1).name, "pi-official");
-    for (const key of Object.keys(fields)) assert.equal(key in oauthBody, false, key);
-    assert.equal((await request("gpt-6-pi", { headers: { Authorization: "Bearer sk-test" }, fields })).status, 200);
-    const apiKeyBody = received.at(-1).body;
-    for (const key of Object.keys(fields)) assert.deepEqual(apiKeyBody[key], fields[key], key);
-    // configuration_update：ChatGPT token 折回 reasoning.effort，API key 保留原 item。
-    const configInput = [
-      { type: "additional_tools", role: "developer", tools: [] },
-      { role: "user", content: "hi" },
-      { type: "configuration_update", reasoning: { effort: "xhigh" } },
-    ];
-    const configFields = { input: configInput, reasoning: { effort: "medium", summary: "auto" } };
-    assert.equal((await request("gpt-6-pi", { headers: { Authorization: "Bearer oauth-token" }, fields: configFields })).status, 200);
-    const foldedBody = received.at(-1).body;
-    assert.equal(received.at(-1).name, "pi-official");
-    assert.equal(foldedBody.input.some((item) => item.type === "configuration_update"), false);
-    assert.equal(foldedBody.input.some((item) => item.type === "additional_tools"), true);
-    assert.equal(foldedBody.reasoning.effort, "xhigh");
-    assert.equal(foldedBody.reasoning.summary, "auto");
-    assert.equal((await request("gpt-6-pi", { headers: { Authorization: "Bearer sk-test" }, fields: configFields })).status, 200);
-    const unfoldedBody = received.at(-1).body;
-    assert.equal(unfoldedBody.input.some((item) => item.type === "configuration_update"), true);
-    assert.equal(unfoldedBody.reasoning.effort, "medium");
-    // 第三方路由同样折回 configuration_update，不把订阅专属 item 透给上游。
-    assert.equal(cli("pi", "wlb").status, 0);
-    assert.equal((await request("gpt-6-pi", { fields: configFields })).status, 200);
-    assert.equal(received.at(-1).name, "wlb");
-    assert.equal(received.at(-1).body.input.some((item) => item.type === "configuration_update"), false);
-    assert.equal(received.at(-1).body.reasoning.effort, "xhigh");
-    // WLB 明确额度耗尽时回退到 Pi 自己的官方路由，并只改写 Pi 的状态。
-    assert.equal(cli("pi", "wlb").status, 0);
-    const beforeFallback = received.length;
-    assert.equal((await request("gpt-exhausted")).status, 200);
-    assert.deepEqual(received.slice(beforeFallback).map((entry) => entry.name), ["wlb", "pi-official"]);
-    assert.equal(JSON.parse(readFileSync(path.join(router.stateDir, "pi-route.json"), "utf8")).route, "official");
-    assert.equal(JSON.parse(readFileSync(path.join(router.stateDir, "gpt-route.json"), "utf8")).route, "wlb");
-    // Pi 路由状态损坏时只阻断 Pi 请求，并提示 route pi 修复命令。
-    writeFileSync(path.join(router.stateDir, "pi-route.json"), "broken");
-    const broken = await request("gpt-6-pi");
-    assert.equal(broken.status, 503);
-    assert.match(broken.body.error.message, /route pi official/);
-    assert.equal((await request("gpt-6-pi", { pi: false })).status, 200);
-    assert.equal(received.at(-1).name, "wlb");
-    // Pi 暂不支持自动路由。
-    assert.equal(cli("pi", "auto").status, 2);
+    writeFileSync(path.join(router.stateDir, "pi-route.json"), JSON.stringify({ version: 1, route: "wlb" }));
+    writeFileSync(path.join(router.stateDir, "gpt-route.json"), JSON.stringify({ version: 1, route: "auto" }));
+    const origin = `http://127.0.0.1:${router.routerPort}`;
+    const auth = `${origin}/_codex-router/${callerKey}`;
+    for (const [method, endpoint] of [
+      ["GET", "/pi"], ["GET", "/pi/"], ["GET", "/pi/health"], ["GET", "/pi/v1/health"],
+      ["GET", "/pi/models"], ["GET", "/pi/v1/models?client_version=fixture"],
+      ["POST", "/pi/responses"], ["POST", "/pi/v1/responses"], ["POST", "/pi/responses/compact"], ["POST", "/pi/v1/responses/compact"],
+      ["POST", "/pi/v1/images/generations"], ["POST", "/pi/v1/alpha/search"],
+      ["POST", "/pi/unrecognized"], ["OPTIONS", "/pi/v1/responses"], ["DELETE", "/pi/unrecognized"],
+    ]) {
+      const result = await fetch(auth + endpoint, {
+        method, headers: { Authorization: "Bearer fixture-token", "Content-Type": "application/json" },
+        body: method === "POST" ? JSON.stringify({ model: "gpt-fixture", input: "fixture" }) : undefined,
+      });
+      assert.equal(result.status, 410, `${method} ${endpoint}`);
+      assert.equal((await result.json()).error.type, "pi_route_retired");
+    }
+    for (const url of [origin + "/pi/v1/models", origin + "/_codex-router/wrong-key/pi/health"]) {
+      const result = await fetch(url);
+      assert.equal(result.status, 401);
+      assert.equal((await result.json()).error.type, "authentication_error");
+    }
+    assert.equal((await fetch(auth + "/pi-test")).status, 404, "only the exact Pi namespace is retired");
+    assert.equal(upstreamCalls, 0);
+    assert.equal(existsSync(path.join(router.stateDir, "auto-route-status.json")), false);
   } finally {
     await router.close();
-    await close(piOfficial);
-    await close(codexOfficial);
-    await close(wlb);
+    await close(upstream);
   }
 });
 
@@ -1368,122 +1254,6 @@ test("孤立工具结果在第三方普通及压缩请求折算为可读历史�
   } finally {
     await router.close();
     await close(upstream);
-  }
-});
-
-test("Pi 命名空间孤立工具结果与 call_id 配对边界遵循与 Codex 相同的转换契约", async () => {
-  const received = [];
-  const upstream = (name) => http.createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const raw = Buffer.concat(chunks).toString("utf8");
-    received.push({ name, url: request.url, body: raw ? JSON.parse(raw) : null });
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify(request.method === "GET"
-      ? { object: "list", data: [{ id: "gpt-6-pi" }] }
-      : {
-          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
-          usage: { input_tokens: 3, output_tokens: 1 },
-        }));
-  });
-  const piOfficial = upstream("pi-official");
-  const wlb = upstream("wlb");
-  const piPort = await listen(piOfficial);
-  const wlbPort = await listen(wlb);
-  const router = await startRouter({
-    PI_NATIVE_BASE_URL: `http://127.0.0.1:${piPort}/v1`,
-    WLB_BASE_URL: `http://127.0.0.1:${wlbPort}`,
-    WLB_API_KEY: "test-wlb-key",
-  });
-  const cli = (...args) =>
-    spawnSync(process.execPath, [path.join(root, "src/gpt-route.mjs"), ...args], {
-      encoding: "utf8",
-      env: {
-        ...process.env,
-        CODEX_HOME: router.stateDir,
-        MODEL_ROUTER_STATE_DIR: router.stateDir,
-        WLB_API_KEY: "test-wlb-key",
-      },
-    });
-  // 合法配对、非空但未配对，以及各命名空间下缺失/空/null/非字符串 call_id 的孤立结果。
-  const pairedCall = { type: "function_call", call_id: "call_paired", name: "read_thread", arguments: "{}" };
-  const paired = { type: "function_call_output", call_id: "call_paired", namespace: "codex_app", name: "read_thread", output: "配对结果" };
-  const unpaired = { type: "function_call_output", call_id: "call_missing", namespace: "agent", name: "open_page", output: "未配对但带调用 ID" };
-  const orphans = [
-    { type: "function_call_output", namespace: "codex_app", name: "read_thread", output: { text: "快照" } },
-    { type: "function_call_output", namespace: "agent", name: "codex_apps_open_page", output: "{\"page_id\":null}" },
-    { type: "function_call_output", namespace: "other", name: "tool_x", output: "其它命名空间" },
-    { type: "function_call_output", call_id: "", name: "empty_tool", output: "空调用 ID" },
-    { type: "function_call_output", call_id: null, name: "null_tool", output: "null 调用 ID" },
-    { type: "function_call_output", call_id: 123, name: "num_tool", output: 456 },
-    { type: "function_call_output", namespace: "codex_app", name: "read_thread" },
-  ];
-  const input = [pairedCall, paired, unpaired, ...orphans];
-  const send = async (endpoint) => {
-    const response = await fetch(
-      `http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/pi/v1/${endpoint}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer test-credential" },
-        body: JSON.stringify({ model: "gpt-6-pi", input, stream: false }),
-      },
-    );
-    if (response.status !== 200) throw new Error(await response.text());
-    await response.arrayBuffer();
-    return received.at(-1);
-  };
-  const expectOrphanTexts = (items) => {
-    const texts = items.map((item) => {
-      assert.equal(item.type, "message");
-      assert.equal(item.role, "user");
-      assert.equal("call_id" in item, false, "折算消息不伪造调用 ID");
-      return item.content[0].text;
-    });
-    assert.match(texts[0], /codex_app\.read_thread/);
-    assert.ok(texts[0].endsWith(JSON.stringify(orphans[0].output)));
-    assert.match(texts[1], /agent\.codex_apps_open_page/);
-    assert.ok(texts[1].endsWith(orphans[1].output));
-    assert.match(texts[2], /other\.tool_x/);
-    assert.ok(texts[2].endsWith("其它命名空间"));
-    assert.match(texts[3], /empty_tool/);
-    assert.ok(texts[3].endsWith("空调用 ID"));
-    assert.match(texts[4], /null_tool/);
-    assert.ok(texts[4].endsWith("null 调用 ID"));
-    assert.match(texts[5], /num_tool/);
-    assert.ok(texts[5].endsWith("456"), "结构化输出折算为 JSON 文本");
-    assert.match(texts[6], /codex_app\.read_thread/);
-    assert.ok(!texts[6].includes("\n"), "缺少输出的孤立结果不伪造输出");
-  };
-  try {
-    // Codex 全局路由切到 WLB 不影响 Pi 自己的官方路由。
-    assert.equal(cli("wlb").status, 0);
-    let record = await send("responses");
-    assert.equal(record.name, "pi-official");
-    assert.equal(record.url, "/v1/responses");
-    assert.deepEqual(record.body.input, input);
-    record = await send("responses/compact");
-    assert.equal(record.name, "pi-official");
-    assert.deepEqual(record.body.input, input);
-    // Pi 切到 WLB：合法配对和非空 call_id（含未配对）保持原样，孤立结果全命名空间折算。
-    assert.equal(cli("pi", "wlb").status, 0);
-    record = await send("responses");
-    assert.equal(record.name, "wlb");
-    assert.equal(record.body.model, "gpt-6-pi");
-    assert.equal(record.body.input.length, input.length);
-    assert.deepEqual(record.body.input[0], pairedCall);
-    assert.deepEqual(record.body.input[1], paired);
-    assert.deepEqual(record.body.input[2], unpaired);
-    expectOrphanTexts(record.body.input.slice(3));
-    // 压缩请求走同一折算路径，转换项顺序一致，其后追加压缩提示。
-    record = await send("responses/compact");
-    assert.equal(record.name, "wlb");
-    assert.ok(record.body.input.length > input.length);
-    assert.deepEqual(record.body.input.slice(0, 3), [pairedCall, paired, unpaired]);
-    expectOrphanTexts(record.body.input.slice(3, 3 + orphans.length));
-  } finally {
-    await router.close();
-    await close(piOfficial);
-    await close(wlb);
   }
 });
 
@@ -1821,157 +1591,84 @@ test("独立 Web Search 请求只转发给原生后端", async () => {
   }
 });
 
-test("agent_message relay 有界并发、按序保留并命中缓存", async () => {
-  let activeRelays = 0;
-  let maxInFlight = 0;
-  let relayCount = 0;
-  const native = http.createServer(async (request, response) => {
+test("原生协作历史只经过官方，第三方显式模型或旧别名在本地拒绝", async () => {
+  const seen = [];
+  let status = 200;
+  const upstream = http.createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    activeRelays += 1;
-    maxInFlight = Math.max(maxInFlight, activeRelays);
-    relayCount += 1;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    activeRelays -= 1;
-    const itemId = body.input?.[0]?.id;
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({
-      output: [{
-        type: "function_call",
-        name: "relay_external_agent_payload",
-        arguments: JSON.stringify({ payload: `plain-${itemId}` }),
-      }],
-    }));
-  });
-  const nativePort = await listen(native);
-  const wlbBodies = [];
-  const wlb = http.createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    wlbBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end('{"status":"completed","output":[]}');
-  });
-  const wlbPort = await listen(wlb);
-  const router = await startRouter({
-    CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${nativePort}/backend-api/codex`,
-    WLB_BASE_URL: `http://127.0.0.1:${wlbPort}`, WLB_API_KEY: "test-wlb-key",
-  });
-  const payloadCount = 263;
-  const input = Array.from({ length: payloadCount }, (_, index) => ({
-    type: "agent_message",
-    id: `agent-${index}`,
-    content: [
-      { type: "input_text", text: "Message Type: NEW_TASK\nPayload:" },
-      { type: "encrypted_content", encrypted_content: `gAAAAA${index}` },
-    ],
-  }));
-  const expected = input.map((item) => `plain-${item.id}`);
-  async function send(items) {
-    const response = await fetch(
-      `http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/v1/responses`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: "wlb-relay/gpt-5.6-sol",
-          input: items,
-          stream: false,
-        }),
-      },
-    );
-    const body = await response.text();
-    assert.equal(response.status, 200, body);
-  }
-
-  try {
-    await send(input);
-    assert.ok(maxInFlight > 1, `expected concurrent relays, got ${maxInFlight}`);
-    assert.ok(maxInFlight <= 4, `relay concurrency exceeded limit: ${maxInFlight}`);
-    assert.equal(relayCount, payloadCount);
-    assert.deepEqual(
-      wlbBodies[0].input.map((item) => item.content?.at(-1)?.text),
-      expected,
-    );
-
-    await send(input);
-    assert.equal(relayCount, payloadCount);
-    assert.deepEqual(
-      wlbBodies[1].input.map((item) => item.content?.at(-1)?.text),
-      expected,
-    );
-
-    const completed = [0, 1].map((index) => ({
-      type: "agent_message",
-      id: `completed-${index}`,
-      author: "agent-completed",
-      content: [
-        { type: "input_text", text: "Message Type: MESSAGE\nPayload:" },
-        { type: "encrypted_content", encrypted_content: `gAAAAAcompleted${index}` },
-      ],
-    }));
-    completed.push({
-      type: "agent_message",
-      id: "completed-final",
-      author: "agent-completed",
-      content: [
-        { type: "input_text", text: "Message Type: FINAL_ANSWER\nPayload:" },
-        { type: "encrypted_content", encrypted_content: "gAAAAAcompleted-final" },
-      ],
+    const bytes = Buffer.concat(chunks);
+    seen.push({
+      method: request.method, url: request.url, authorization: request.headers.authorization,
+      body: bytes.length ? JSON.parse(bytes) : null,
     });
-    await send(completed);
-    assert.equal(relayCount, payloadCount + 3);
-    assert.deepEqual(
-      wlbBodies[2].input.map((item) => item.content?.at(-1)?.text),
-      ["plain-completed-0", "plain-completed-1", "plain-completed-final"],
-    );
-
-    const latest = [completed[2], {
-      type: "agent_message",
-      id: "completed-latest",
-      author: "agent-completed",
-      content: [
-        { type: "input_text", text: "Message Type: MESSAGE\nPayload:" },
-        { type: "encrypted_content", encrypted_content: "gAAAAAcompleted-latest" },
-      ],
-    }];
-    await send(latest);
-    assert.equal(relayCount, payloadCount + 4);
-    assert.deepEqual(wlbBodies[3].input.map((item) => item.content?.at(-1)?.text), [
-      "plain-completed-final",
-      "plain-completed-latest",
-    ]);
-
-    const retained = [
-      {
-        type: "agent_message",
-        id: "retained-new-task",
-        content: [{ type: "input_text", text: "Message Type: NEW_TASK\nPayload:" }, { type: "encrypted_content", encrypted_content: "gAAAAAretained-new-task" }],
-      },
-      {
-        type: "agent_message",
-        id: "retained-followup",
-        content: [{ type: "input_text", text: "Message Type: FOLLOWUP_TASK\nPayload:" }, { type: "encrypted_content", encrypted_content: "gAAAAAretained-followup" }],
-      },
-      {
-        type: "agent_message",
-        id: "retained-unknown",
-        content: [{ type: "input_text", text: "handoff without recognized type" }, { type: "encrypted_content", encrypted_content: "gAAAAAretained-unknown" }],
-      },
-    ];
-    await send(retained);
-    assert.equal(relayCount, payloadCount + 6);
-    assert.equal(wlbBodies[4].input.length, retained.length);
-    assert.deepEqual(wlbBodies[4].input.slice(0, 2).map((item) => item.content?.at(-1)?.text), [
-      "plain-retained-new-task",
-      "plain-retained-followup",
-    ]);
-    assert.match(wlbBodies[4].input[2].content?.[0]?.text || "", /handoff without recognized type/);
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(status === 200 ? { output: [] } : { error: { code: "usage_limit_reached" } }));
+  });
+  const base = `http://127.0.0.1:${await listen(upstream)}`;
+  const router = await startRouter({
+    CODEX_NATIVE_BASE_URL: base + "/official", CODEX_ROUTER_GPT_USAGE_URL: base + "/quota",
+    WLB_BASE_URL: base + "/wlb", WLB_API_KEY: "test-wlb-key",
+    SUPERGPT_BASE_URL: base + "/supergpt", SUPERGPT_API_KEY: "test-supergpt-key",
+    CODEX_ROUTER_NATIVE_RETRIES: "0",
+  });
+  const part = { type: "encrypted_content", encrypted_content: "gAAAAAfixtureOnly" };
+  const label = { type: "input_text", text: "Message Type: MESSAGE\nPayload:" };
+  const agent = { type: "agent_message", content: [label, part] };
+  const legacy = { type: "agent_message", content: [label, { type: "encrypted_content", encrypted_content: "synthetic legacy plaintext" }] };
+  const toolResult = { type: "function_call_output", call_id: "fixture", output: [part] };
+  const send = async (model, endpoint, input, headers = {}) => {
+    const response = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/v1/${endpoint}`, {
+      method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer official-fixture", ...headers },
+      body: JSON.stringify({ model, stream: false, input }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const state = (file, value) => writeFileSync(path.join(router.stateDir, file), value);
+  try {
+    state("native-aliases.json", JSON.stringify({ version: 1, aliases: { "fixture-alias": "wlb-relay/gpt-5.6-sol" } }));
+    state("subagent-route.json", JSON.stringify({ version: 1, route: "auto" }));
+    state("subagent-auto-route-status.json", JSON.stringify({ mode: "auto", effectiveMode: "supergpt" }));
+    for (const main of ["auto", "supergpt", "broken"]) {
+      state("gpt-route.json", main === "broken" ? "broken" : JSON.stringify({ version: 1, route: main }));
+      for (const [endpoint, input, headers] of [
+        ["responses", [agent, legacy]],
+        ["responses/compact", [legacy]],
+        ["responses", [toolResult, { type: "compaction_trigger" }]],
+        ["responses", [part]],
+        ["responses", [{ type: "agent_message", encrypted_content: "opaque-field-fixture" }]],
+        ["responses", [], { "x-openai-subagent": "true" }],
+      ]) {
+        const before = seen.length;
+        assert.equal((await send("gpt-fixture", endpoint, input, headers)).status, 200);
+        assert.deepEqual(seen.slice(before), [{
+          method: "POST", url: `/official/${endpoint}`, authorization: "Bearer official-fixture",
+          body: { model: "gpt-fixture", stream: false, input },
+        }], "one original official request, no quota check or additional model call");
+      }
+    }
+    for (const model of ["wlb-relay/gpt-5.6-sol", "fixture-alias"]) {
+      for (const [endpoint, input] of [
+        ["responses", [agent]], ["responses/compact", [legacy]], ["responses", [agent, { type: "compaction_trigger" }]],
+      ]) {
+        const before = seen.length;
+        const result = await send(model, endpoint, input);
+        assert.equal(result.status, 409);
+        assert.equal(result.body.error.type, "official_route_required");
+        assert.equal(seen.length, before, "rejection is local");
+      }
+    }
+    state("gpt-route.json", JSON.stringify({ version: 1, route: "auto" }));
+    status = 429;
+    const before = seen.length;
+    const exhausted = await send("gpt-fixture", "responses", [agent]);
+    assert.equal(exhausted.status, 429);
+    assert.equal(exhausted.body.error.code, "usage_limit_reached");
+    assert.deepEqual(seen.slice(before).map((entry) => entry.url), ["/official/responses"]);
+    assert.equal(existsSync(path.join(router.stateDir, "auto-route-status.json")), false);
   } finally {
     await router.close();
-    await close(native);
-    await close(wlb);
+    await close(upstream);
   }
 });
 
@@ -2943,95 +2640,4 @@ test("auto 主代理按额度阈值恢复优先级，普通和两种压缩完整
     assert.ok(events.some((event) => event.provider === "openai" && event.status === 429));
     assert.ok(events.some((event) => event.provider === "supergpt-relay" && event.status === 200));
   } finally { await router.close(); await Promise.all(servers.map(close)); }
-});
-
-
-test("子代理 auto 仅在官方 GPT 与 SuperGPT 间切换且不请求 WLB", async () => {
-  let gptUsed = 0;
-  const seen = [];
-  const official = http.createServer(async (request, response) => {
-    if (request.method === "GET") {
-      seen.push("official-usage");
-      response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({
-        rate_limit: {
-          primary_window: { used_percent: gptUsed },
-          secondary_window: { used_percent: 10 },
-        },
-      }));
-      return;
-    }
-    seen.push("official");
-    request.resume();
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ output: [], usage: { input_tokens: 1, output_tokens: 1 } }));
-  });
-  const supergpt = http.createServer(async (request, response) => {
-    seen.push("supergpt");
-    request.resume();
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ output: [], usage: { input_tokens: 1, output_tokens: 1 } }));
-  });
-  const wlb = http.createServer(async (request, response) => {
-    seen.push("wlb");
-    request.resume();
-    response.writeHead(500, { "Content-Type": "application/json" });
-    response.end("{}");
-  });
-  const officialPort = await listen(official);
-  const supergptPort = await listen(supergpt);
-  const wlbPort = await listen(wlb);
-  const router = await startRouter({
-    CODEX_NATIVE_BASE_URL: "http://127.0.0.1:" + officialPort,
-    CODEX_ROUTER_GPT_USAGE_URL: "http://127.0.0.1:" + officialPort + "/usage",
-    SUPERGPT_BASE_URL: "http://127.0.0.1:" + supergptPort + "/v1",
-    SUPERGPT_API_KEY: "test-supergpt-key",
-    WLB_BASE_URL: "http://127.0.0.1:" + wlbPort,
-    WLB_API_KEY: "test-wlb-key",
-    CODEX_ROUTER_AUTO_REFRESH_MS: "0",
-  });
-  const cli = (route) => spawnSync(process.execPath, [path.join(root, "src/gpt-route.mjs"), "subagent", route], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      CODEX_HOME: router.stateDir,
-      MODEL_ROUTER_STATE_DIR: router.stateDir,
-      SUPERGPT_API_KEY: "test-supergpt-key",
-      WLB_API_KEY: "test-wlb-key",
-    },
-  });
-  const request = async () => {
-    const response = await fetch("http://127.0.0.1:" + router.routerPort + "/_codex-router/" + callerKey + "/responses", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer test-official-key",
-        "chatgpt-account-id": "subagent-auto-account",
-        "x-openai-subagent": "true",
-      },
-      body: JSON.stringify({ model: "gpt-subagent-auto", input: [], stream: false }),
-    });
-    return response.status;
-  };
-  try {
-    const configured = cli("auto");
-    assert.equal(configured.status, 0, configured.stderr);
-    assert.equal(await request(), 200);
-    assert.deepEqual(seen, ["official-usage", "official"]);
-    gptUsed = 95;
-    assert.equal(await request(), 200);
-    assert.deepEqual(seen.slice(2), ["official-usage", "supergpt"]);
-    assert.equal(seen.includes("wlb"), false);
-    gptUsed = 0;
-    assert.equal(await request(), 200);
-    assert.deepEqual(seen.slice(4), ["official-usage", "official"]);
-    assert.equal(JSON.parse(readFileSync(path.join(router.stateDir, "subagent-route.json"))).route, "auto");
-    assert.equal(existsSync(path.join(router.stateDir, "auto-route-status.json")), false);
-    assert.equal(existsSync(path.join(router.stateDir, "subagent-auto-route-status.json")), true);
-  } finally {
-    await router.close();
-    await close(official);
-    await close(supergpt);
-    await close(wlb);
-  }
 });

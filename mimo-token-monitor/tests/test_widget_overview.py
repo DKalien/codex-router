@@ -1678,39 +1678,6 @@ class TestRouterStatusDisplay(unittest.TestCase):
         finally:
             w.close()
 
-    def test_pi_menu_triggers_route_and_only_checks_confirmed_status(self):
-        w = _make_widget()
-        try:
-            self.assertEqual(w._pi_route_actions["wlb"].text(), "切换 Pi 到 WLB")
-            w._set_pi_route("official")
-            with patch.object(w, "_start_router_operation") as start:
-                w._pi_route_actions["wlb"].trigger()
-            start.assert_called_once_with("pi-route-wlb")
-            w._set_pi_route("official")
-            self.assertFalse(w._pi_route_actions["wlb"].isChecked())
-            w._tray_icon.showMessage = Mock()
-            w._on_router_operation_done(
-                RouterResult(True, "Pi 路由已切换到 WLB", route_enabled=True,
-                             pi_route="wlb")
-            )
-            self.assertEqual(w._router_status, "Pi 路由已切换到 WLB")
-            self.assertEqual(w._pi_route, "wlb")
-            self.assertEqual(
-                [route for route, action in w._pi_route_actions.items() if action.isChecked()],
-                ["wlb"],
-            )
-            w._on_router_status_done(
-                RouterResult(True, "路由已开启", route_enabled=True,
-                             gpt_route="official", pi_route="official")
-            )
-            self.assertTrue(w._pi_route_actions["official"].isChecked())
-            self.assertFalse(w._pi_route_actions["wlb"].isChecked())
-            w._on_router_operation_done(RouterResult(False, "切换 Pi 路由失败"))
-            self.assertIsNone(w._pi_route)
-            self.assertFalse(any(action.isChecked() for action in w._pi_route_actions.values()))
-        finally:
-            w.close()
-
     def test_router_operation_start_status_labels(self):
         expected = {
             "enable": "正在开启路由",

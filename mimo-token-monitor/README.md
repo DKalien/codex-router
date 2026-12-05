@@ -15,7 +15,7 @@ MiMo Token Plan、WLB、GPT 5 小时/周限额用量及 SuperGPT 账户余额监
 - **跨窗口边框吸附**：可与 ETF Tracker 悬浮窗相互吸附，主屏和副屏均支持，并兼容不同 DPI 的显示器
 - **系统托盘**：最小化到托盘，双击恢复，实时 tooltip，并可直接重启悬浮窗
 - **Claude 配置切换**：从托盘在多个 Claude Code 配置模板之间切换，只更新 `~/.claude/settings.json` 的指定 `env` 参数
-- **Codex Router 维护**：从托盘查看当前状态、分别切换主代理和子代理的官方 / WLB / SuperGPT 路由，并开启、关闭或重启路由器
+- **Codex Router 维护**：从托盘查看当前状态、切换 Codex 主代理路由，并开启、关闭或重启路由器
 - **单实例运行**：防止重复启动；再次运行会自动恢复并置顶已有窗口
 - **WLB 用量显示**：标题栏循环图标可切换 MiMo Token / WLB 模式，支持配置 WLB API（默认 https://codex.wlbclub.com），显示剩余百分比、已用百分比、进度条和状态；接口返回 `reset_at` 时同时显示 7 日窗口重置日期
 - **用量总览页面**：第一行左侧为 Mimo 套餐用量及手填订阅到期日的剩余天数，右侧为 API余额（SuperGPT 账户余额），金额右对齐、每 100 原币种为一层血条，在同一条内叠加颜色并在条内右侧显示层数。下方 WLB 日/周限额与 GPT 主/周窗口分别显示重置时分或距重置的剩余时长、右对齐剩余百分比和左右分段进度条
@@ -175,7 +175,7 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
     ]
     ```
     切换时其他 settings 内容（hooks、权限、插件等）保持不变；Claude Code 已打开的会话通常需要重启后生效。
-  - 路由控制：菜单显示“已开启”“已关闭”或“状态未知”；主代理可选择自动（WLB → GPT → SuperGPT）或切换到 WLB / SuperGPT / GPT，子代理可选择自动（GPT → SuperGPT）或手动切换供应商，Pi 可独立切换 WLB / SuperGPT / GPT（官方），也可开启、关闭或重启 Codex Router
+  - 路由控制：菜单显示“已开启”“已关闭”或“状态未知”。主代理可以选择自动（WLB → GPT → SuperGPT）或手动选择 WLB / SuperGPT / GPT。菜单也可开启、关闭或重启 Codex Router。
   - 重启悬浮窗：退出当前进程并释放单实例锁后启动新实例
   - 悬停托盘图标：显示用量概览
 
@@ -217,15 +217,9 @@ python -m PyInstaller MiMo-Token-Monitor.spec --clean
   Node Router 在请求到来时刷新额度，默认缓存 30 秒；没有整机常驻定时器，悬浮窗也不参与额度决策。
   同一请求至多尝试三家、每家一次，只有明确额度失败且尚未输出时才继续降级，SuperGPT 为终点。
   查询失败时保留已有档位；首次无法可靠判断则明确报错，不凭网络、认证或普通限流错误猜测额度。
-  子代理 auto 按官方 GPT → SuperGPT 自动切换，阈值与主代理一致；WLB 不进入子代理自动循环。`codex-auto-review` 特殊模型继续使用官方。
-- “路由控制 → 子代理供应商”可独立选择 WLB / SuperGPT / GPT（官方），默认官方。
-  菜单调用 `gpt-route.mjs subagent auto|wlb|supergpt|official`，同样要求 Router 已开启；
-  选择对所有任务后续已识别的原生 GPT 子代理请求生效。主代理和子代理分别勾选已确认的供应商，
-  用量标题高亮表示主代理路由。需要配套支持该命令的 Router；首次更新源码后重启 Router
-  和悬浮窗以加载新功能，之后切换供应商无需重启。
-- “路由控制 → Pi 路由”可独立选择 WLB / SuperGPT / GPT（官方），默认官方，无 auto 模式。
-  菜单调用 `gpt-route.mjs pi official|wlb|supergpt`，同样要求 Router 已开启；仅影响 Pi 的
-  GPT 请求，Codex 主代理与子代理路由及用量高亮保持不变。需要配套支持 `route pi` 的 Router。
+  `codex-auto-review` 模型使用官方后端。
+- 已识别的 Codex 原生 GPT 子代理固定走官方。升级已有源码安装后，可在空闲时重启 Router 以加载分流变更，重新打开悬浮窗以加载托盘菜单。
+- 旧版的 Pi 路由菜单已退役。曾使用该功能的用户可按 [Pi 直连迁移说明](../README.md#从旧版-pi-路由恢复直连) 恢复 Pi 原有端点。
 - “开启路由”和“关闭路由”复用路由器的 `codex-router.ps1 enable|disable`，因此会
   同步调整 Codex 配置和后台服务；“重启路由器”只重启现有服务。
 - 程序启动后、关闭托盘菜单时及每 30 秒，会在后台调用 `node src/status.mjs --json`，

@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from requests import exceptions
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import supergpt_balance
 
@@ -53,7 +55,7 @@ class TestSuperGPTBalance(unittest.TestCase):
                     self.assertEqual(supergpt_balance.fetch_balance(), {"ok": True, "balance": float(amount), "currency": "USD", "error": None})
                     session.assert_called_once_with()
                     self.assertIs(client.trust_env, False)
-                    client.get.assert_called_once_with("https://api.supergpt.dev/v1/usage", headers={"Authorization": "Bearer test-secret"}, timeout=(3, 10), allow_redirects=False)
+                    client.get.assert_called_once_with("https://api.supergpt.dev/v1/usage", headers={"Authorization": "Bearer test-secret"}, timeout=(6, 10), allow_redirects=False)
                     response.close.assert_called_once()
 
     def test_custom_url_and_api_key_override_router_defaults(self):
@@ -71,7 +73,7 @@ class TestSuperGPTBalance(unittest.TestCase):
                     client.get.assert_called_once_with(
                         "https://example.test/v1/usage",
                         headers={"Authorization": "Bearer configured-key"},
-                        timeout=(3, 10), allow_redirects=False,
+                        timeout=(6, 10), allow_redirects=False,
                     )
                     response.close.assert_called_once()
             router_key.assert_not_called()
@@ -128,16 +130,49 @@ class TestSuperGPTBalance(unittest.TestCase):
                 self.assertNotIn("test-secret", result["error"])
                 response.json.assert_not_called()
                 response.close.assert_called_once()
+                session.return_value.__enter__.return_value.get.assert_called_once()
         response = Mock(status_code=200)
         response.json.side_effect = ValueError("test-secret")
         with patch("supergpt_balance._api_key", return_value="test-secret"), patch("supergpt_balance.requests.Session") as session:
             session.return_value.__enter__.return_value.get.return_value = response
             self.assertNotIn("test-secret", supergpt_balance.fetch_balance()["error"])
             response.close.assert_called_once()
-        with patch("supergpt_balance._api_key", return_value="test-secret"), \
-             patch("supergpt_balance.requests.Session") as session:
-            session.return_value.__enter__.return_value.get.side_effect = supergpt_balance.requests.Timeout("test-secret")
-            self.assertNotIn("test-secret", supergpt_balance.fetch_balance()["error"])
+
+    def test_temporary_disconnect_recovers_with_same_direct_request(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"balance": 4.25, "unit": "USD"}
+        with patch("supergpt_balance.requests.Session") as session, patch("supergpt_balance.time.sleep") as delay:
+            client = session.return_value.__enter__.return_value
+            client.get.side_effect = [exceptions.ConnectionError(), response]
+            result = supergpt_balance.fetch_balance("https://example.test", "test-secret")
+        delay.assert_called_once_with(0.5)
+        self.assertEqual(result, {"ok": True, "balance": 4.25, "currency": "USD", "error": None})
+        first, second = client.get.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args, ("https://example.test/v1/usage",))
+        self.assertFalse(first.kwargs["allow_redirects"])
+        self.assertIs(client.trust_env, False)
+        response.close.assert_called_once()
+
+    def test_network_failures_report_safe_reason_and_limit_attempts(self):
+        for error, reason, attempts in (
+            (exceptions.ConnectTimeout, "连接超时", 2),
+            (exceptions.ReadTimeout, "读取响应超时", 2),
+            (exceptions.ConnectionError, "网络连接失败", 2),
+            (exceptions.ChunkedEncodingError, "响应传输中断", 2),
+            (exceptions.SSLError, "TLS", 1),
+            (exceptions.InvalidHeader, "请求失败", 1),
+        ):
+            with self.subTest(error=error), patch("supergpt_balance.requests.Session") as session, \
+                 patch("supergpt_balance.time.sleep"):
+                client = session.return_value.__enter__.return_value
+                client.get.side_effect = error("test-secret")
+                result = supergpt_balance.fetch_balance(api_key="test-secret")
+                self.assertEqual(client.get.call_count, attempts)
+                self.assertIsNone(result["balance"])
+                self.assertIn(reason, result["error"])
+                self.assertEqual("已重试 1 次" in result["error"], attempts == 2)
+                self.assertNotIn("test-secret", result["error"])
 
 
 class _LocalUsageServer:

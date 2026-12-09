@@ -1,8 +1,10 @@
 """查询 SuperGPT 账户余额，支持本地设置并兼容 Router 密钥。"""
 
 import math
+import time
 
 import requests
+from requests import exceptions
 
 from provider_keys import read_key
 from usage_url import UsageUrlError, usage_endpoint
@@ -37,14 +39,30 @@ def fetch_balance(base_url: str = "", api_key: str = "") -> dict:
     try:
         with requests.Session() as session:
             session.trust_env = False
-            response = session.get(
-                url,
-                headers={"Authorization": f"Bearer {key}"},
-                timeout=(3, 10),
-                allow_redirects=False,
-            )
+            for attempt in range(2):
+                try:
+                    response = session.get(
+                        url,
+                        headers={"Authorization": f"Bearer {key}"},
+                        timeout=(6, 10),
+                        allow_redirects=False,
+                    )
+                    break
+                except exceptions.SSLError:
+                    return _failure("SuperGPT 余额查询 TLS 安全连接失败")
+                except (exceptions.Timeout, exceptions.ConnectionError, exceptions.ChunkedEncodingError) as exc:
+                    if attempt == 0:
+                        time.sleep(0.5)
+                        continue
+                    reason = {
+                        "ConnectTimeout": "连接超时",
+                        "ReadTimeout": "读取响应超时",
+                        "Timeout": "请求超时",
+                        "ChunkedEncodingError": "响应传输中断",
+                    }.get(type(exc).__name__, "网络连接失败")
+                    return _failure(f"SuperGPT 余额查询{reason}（已重试 1 次）")
     except requests.RequestException:
-        return _failure("SuperGPT 余额查询网络连接失败")
+        return _failure("SuperGPT 余额查询请求失败")
     try:
         if response.status_code in (301, 302, 303, 307, 308):
             return _failure(

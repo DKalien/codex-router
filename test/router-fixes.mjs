@@ -2641,3 +2641,57 @@ test("auto 主代理按额度阈值恢复优先级，普通和两种压缩完整
     assert.ok(events.some((event) => event.provider === "supergpt-relay" && event.status === 200));
   } finally { await router.close(); await Promise.all(servers.map(close)); }
 });
+
+test("输入项 ID 归一化：非 OpenAI 前缀的 id 转发前被移除，合规 id 与未知类型保持原样", async () => {
+  const received = [];
+  const upstream = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received.push(JSON.parse(Buffer.concat(chunks)));
+    response.writeHead(200, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "fixture" }] }],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    }));
+  });
+  const port = await listen(upstream);
+  const directory = mkdtempSync(path.join(os.tmpdir(), "codex-router-item-ids-"));
+  const input = [
+    { type: "message", id: "item_c76a99704f2cb7c2ba496512", role: "user", content: [{ type: "input_text", text: "fixture" }] },
+    { type: "message", id: "msg_fixture", role: "assistant", content: [{ type: "output_text", text: "kept" }] },
+    { type: "reasoning", id: "item_rs_fixture", encrypted_content: "gAAAAAfixture", summary: [] },
+    { type: "function_call", id: "item_fc_fixture", call_id: "call_fixture", name: "read_fixture", arguments: "{}" },
+    { type: "future_input_item", id: "item_unknown", value: { preserve: true } },
+  ];
+  const expected = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "fixture" }] },
+    { type: "message", id: "msg_fixture", role: "assistant", content: [{ type: "output_text", text: "kept" }] },
+    { type: "reasoning", encrypted_content: "gAAAAAfixture", summary: [] },
+    { type: "function_call", call_id: "call_fixture", name: "read_fixture", arguments: "{}" },
+    { type: "future_input_item", id: "item_unknown", value: { preserve: true } },
+  ];
+  try {
+    for (const native of [false, true]) {
+      const router = await startRouter({
+        MODEL_ROUTER_REGISTRY: writeCompatibilityRegistry(directory),
+        WLB_BASE_URL: `http://127.0.0.1:${port}/v1`, WLB_API_KEY: "test-wlb-key",
+        SUPERGPT_BASE_URL: `http://127.0.0.1:${port}/v1`, SUPERGPT_API_KEY: "test-supergpt-key",
+        CODEX_NATIVE_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        CODEX_ROUTER_SESSIONS_PATH: "", CODEX_ROUTER_SESSION_INDEX: "",
+      });
+      try {
+        if (!native) writeFileSync(path.join(router.stateDir, "gpt-route.json"), JSON.stringify({ version: 1, route: "wlb" }));
+        const before = received.length;
+        const response = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/v1/responses`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer official-fixture", "ChatGPT-Account-Id": "private-fixture" },
+          body: JSON.stringify({ model: "gpt-fixture", input, stream: false, store: false }),
+        });
+        assert.equal(response.status, 200, await response.text());
+        assert.equal(received.length, before + 1);
+        assert.deepEqual(received.at(-1).input, expected, native ? "native" : "routed");
+      } finally { await router.close(); }
+    }
+  } finally { await close(upstream); rmSync(directory, { recursive: true, force: true }); }
+});

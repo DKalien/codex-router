@@ -494,9 +494,43 @@ function messageItem(text) {
   };
 }
 
+// Third-party Responses providers sometimes return output items whose `id` uses a
+// non-OpenAI prefix (e.g. "item_..."). Codex stores those items and replays them
+// in the next request's `input`, and strict upstreams (OpenAI's native
+// Responses API and some relays) then reject the whole request with
+// "Invalid 'input[N].id': ... Expected an ID that begins with 'msg'".
+// Input item ids are optional in the Responses API, so a non-conforming id is
+// dropped rather than rewritten: tool pairing uses `call_id`, reasoning replay
+// uses `encrypted_content`, and no replay path depends on the client-supplied
+// id. Conforming ids and unknown item types are left untouched.
+const INPUT_ITEM_ID_PREFIX = {
+  message: "msg_",
+  reasoning: "rs_",
+  function_call: "fc_",
+  computer_call: "cu_",
+  file_search_call: "fs_",
+  web_search_call: "ws_",
+  image_generation_call: "ig_",
+  code_interpreter_call: "ci_",
+  mcp_call: "mcp_",
+  mcp_list_tools: "mcp_",
+  mcp_approval_request: "mcp_",
+};
+
+function normalizeInputItemIds(input) {
+  if (!Array.isArray(input)) return input;
+  return input.map((item) => {
+    const prefix = INPUT_ITEM_ID_PREFIX[item?.type];
+    if (!prefix || typeof item?.id !== "string" || item.id.startsWith(prefix)) return item;
+    const normalized = { ...item };
+    delete normalized.id;
+    return normalized;
+  });
+}
+
 function normalizeRoutedInput(input, compatibility) {
   if (!Array.isArray(input)) return input;
-  return input
+  return normalizeInputItemIds(input)
     .map((item) => {
       // 孤立工具结果缺少 call_id 就无法与调用配对，严格的标准 Responses HTTP
       // 上游会以 "function_call_output requires call_id" 拒绝整个请求（如
@@ -547,7 +581,7 @@ function sanitizeReasoningForNative(item) {
 
 function normalizeNativeInput(input) {
   if (!Array.isArray(input)) return input;
-  return input
+  return normalizeInputItemIds(input)
     .map((item) => {
       if (item?.type === "reasoning") return sanitizeReasoningForNative(item);
       if (item?.type !== "compaction") return item;

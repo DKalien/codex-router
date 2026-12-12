@@ -346,6 +346,30 @@ class TestExitRuntime(unittest.TestCase):
             self.assertIsNone(widget._effective_gpt_route)
             self.assertFalse(any(action.isChecked() for action in widget._gpt_route_actions.values()))
 
+    def test_failed_status_keeps_last_confirmed_route_until_recovery(self):
+        with managed_widget({"position": [100, 100]}) as widget:
+            failure = RouterResult(False, "检查路由状态失败")
+            widget._on_router_status_done(failure)
+            self.assertIsNone(widget._effective_gpt_route)
+
+            widget._on_router_status_done(RouterResult(
+                True, "自动路由已开启", route_enabled=True,
+                gpt_route="auto", gpt_effective_route="wlb",
+            ))
+            widget._on_router_status_done(failure)
+            self.assertEqual(widget._router_menu_action.text(), "路由控制（状态未知）")
+            self.assertEqual(widget._effective_gpt_route, "wlb")
+
+            widget._on_router_status_done(RouterResult(True, "路由未就绪", route_enabled=True))
+            self.assertEqual(widget._effective_gpt_route, "wlb")
+            self.assertTrue(widget._gpt_route_actions["auto"].isChecked())
+
+            widget._on_router_status_done(RouterResult(
+                True, "官方直连", route_enabled=False, gpt_route="official",
+            ))
+            self.assertEqual(widget._effective_gpt_route, "official")
+            self.assertTrue(widget._gpt_route_actions["official"].isChecked())
+
     def test_router_status_updates_tray_menu(self):
         with managed_widget({"position": [100, 100]}) as widget:
             worker = Mock()

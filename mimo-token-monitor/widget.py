@@ -81,7 +81,7 @@ def _fmt_tokens(n) -> str:
 
 
 def _expiry_days_left(expiry_date):
-    """Return days until the user-entered expiry date, or None if invalid."""
+    """按本地自然日计算剩余天数。"""
     expiry_text = str(expiry_date or "").strip()
     if not expiry_text:
         return None
@@ -94,17 +94,8 @@ def _expiry_days_left(expiry_date):
 
 
 def _format_expiry(expiry_date) -> str:
-    """Format the user-entered expiry date and add a short-term reminder."""
-    expiry_text = str(expiry_date or "").strip()
-    if not expiry_text:
-        return "未设置"
-
-    days_left = _expiry_days_left(expiry_text)
-    if days_left is None:
-        return expiry_text
-    if 0 <= days_left < 7:
-        return f"{expiry_text}，还剩{days_left}天"
-    return expiry_text
+    remaining = _format_overview_expiry(expiry_date)
+    return f"{expiry_date}（剩余{remaining}）" if remaining else "未设置"
 
 
 def _format_overview_expiry(expiry_date) -> str:
@@ -380,9 +371,9 @@ class SettingsDialog(QDialog):
         expiry_row = QHBoxLayout()
         expiry_row.addWidget(self.expiry_edit, 1)
         expiry_row.addWidget(renew_btn)
-        layout.addRow("订阅到期（手填）:", expiry_row)
+        layout.addRow("备用到期日（手填）:", expiry_row)
 
-        self.expiry_alert_check = QCheckBox("距手填订阅到期日不足或等于 3 天时显示红色")
+        self.expiry_alert_check = QCheckBox("剩余 3 天及以内时在 MiMo 详情中标红")
         self.expiry_alert_check.setChecked(cfg.get("expiry_alert_enabled", True))
         layout.addRow("到期提醒:", self.expiry_alert_check)
 
@@ -418,7 +409,7 @@ class SettingsDialog(QDialog):
 
         hint = QLabel(
             "MiMo：从启动悬浮窗的进程环境读取 MIMO_API_KEY。请使用个人 Token Plan 的 tp- 专属密钥，区域须与控制台 Base URL 一致。\n"
-            "订阅到期：可手动记录；账单周期由额度接口返回。\n"
+            "剩余天数优先按官方账期结束时间（本地日期）计算，获取失败时使用备用到期日。\n"
             "快照路径: 填写后会生成 JSON 供 claude-hud 读取显示用量\n"
             "WLB: 填写 Base URL 和 API Key 后可点击标题栏切换图标显示第三方用量\n"
             "WLB / SuperGPT API Key: 与 Router 共用，保存后双方生效；留空保持不变\n"
@@ -884,9 +875,26 @@ class TokenWidget(QWidget):
         total = quota["total_credits"]
         return (total - quota["remaining_credits"]) / total * 100 if total else None
 
+    def _mimo_expiry(self) -> tuple[str, str]:
+        # 查询失败时仍保留旧积分，倒计时则按手填日期计算。
+        if self._quota is not None and not self._mimo_error:
+            try:
+                end = api_client.parse_mimo_utc(self._quota["period"]["end_at"])
+                return "账期结束", end.astimezone().date().isoformat()
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                pass
+        return "手填到期", str(self.cfg.get("expiry_date") or "").strip()
+
+    def _mimo_renewal_text(self) -> str:
+        renewal = self._quota.get("auto_renew") if self._quota and not self._mimo_error else None
+        state = "开" if renewal is True else "关" if renewal is False else "未知"
+        return f"自动续费：{state}"
+
     def _build_mimo_tooltip_lines(self) -> list:
+        label, expiry = self._mimo_expiry()
+        plan_lines = [f"{label}（本地）: {_format_expiry(expiry)}", self._mimo_renewal_text()]
         if self._quota is None:
-            return []
+            return plan_lines
         quota = self._quota["quota"]
         period = self._quota["period"]
         return [
@@ -896,7 +904,7 @@ class TokenWidget(QWidget):
             f"剩余: {quota['remaining_credits']:,} 积分",
             f"今日估算: {_fmt_tokens(self._daily_used)} 积分（自本地当日首次成功采样起）",
             f"账期（UTC）: {period['start_at']} 至 {period['end_at']}",
-            f"订阅到期（手填）: {_format_expiry(self.cfg.get('expiry_date'))}",
+            *plan_lines,
         ]
 
     def _build_third_party_tooltip_lines(self) -> list:
@@ -931,8 +939,7 @@ class TokenWidget(QWidget):
             detail = self._error_display_detail("SuperGPT", self._supergpt_error)
             lines.append(f"SuperGPT{stale}: {detail}")
         lines.append(f"Token Plan 剩余: {self._format_overview_percent(self._mimo_used_percent(), bool(self._mimo_source))}")
-        if self._quota is not None:
-            lines.extend(self._build_mimo_tooltip_lines())
+        lines.extend(self._build_mimo_tooltip_lines())
         has_api_key = self._tp_key_configured
         tp_weekly = self._tp_data if has_api_key and isinstance(self._tp_data, dict) else None
         tp_daily = tp_weekly.get("daily") if isinstance(tp_weekly, dict) else None
@@ -1422,10 +1429,9 @@ class TokenWidget(QWidget):
     def _on_router_status_done(self, result: router_control.RouterResult):
         self._finish_router_worker()
         self._set_router_state(result.route_enabled if result.ok else None)
-        self._set_gpt_route(
-            result.gpt_route if result.ok else None,
-            result.gpt_effective_route if result.ok else None,
-        )
+        # 状态可读但路由未就绪时，也保留上次确认的线路。
+        if result.ok and result.gpt_route is not None:
+            self._set_gpt_route(result.gpt_route, result.gpt_effective_route)
         if self._queued_router_operation is not None:
             operation = self._queued_router_operation
             self._queued_router_operation = None
@@ -1657,6 +1663,14 @@ class TokenWidget(QWidget):
         p.setPen(QPen(TEXT_COLOR))
 
         if display_mode == OVERVIEW_MODE:
+            left = self._switch_rect.right() + 4
+            renewal_rect = QRect(left, 7, self._pin_btn_rect.left() - left - 4, 20)
+            renewal = f"MiMo {self._mimo_renewal_text()}"
+            font = QFont("Microsoft YaHei", 8)
+            if QFontMetrics(font).horizontalAdvance(renewal) > renewal_rect.width():
+                font.setPointSize(7)
+            p.setFont(font)
+            p.drawText(renewal_rect, Qt.AlignmentFlag.AlignCenter, renewal)
             self._paint_overview(p)
         elif display_mode == THIRD_PARTY_MODE:
             self._paint_third_party(p)
@@ -1673,17 +1687,18 @@ class TokenWidget(QWidget):
                        f"剩余 {_fmt_tokens(quota['remaining_credits'])}")
             p.setPen(QPen(ACCENT_GREEN))
             p.drawText(16, 94, f"今日估算: {_fmt_tokens(self._daily_used)} 积分")
-            p.setPen(QPen(DIM))
-            end_date = self._quota["period"]["end_at"].split()[0]
-            p.drawText(16, 109, f"账期结束（UTC） {end_date}")
-            expiry = self.cfg.get("expiry_date")
-            days_left = _expiry_days_left(expiry)
-            if self.cfg.get("expiry_alert_enabled", True) and days_left is not None and days_left <= 3:
-                p.setPen(QPen(ACCENT_RED))
-            p.drawText(16, 124, f"订阅到期（手填） {_format_expiry(expiry)}")
         else:
             p.setPen(QPen(DIM))
             p.drawText(16, 50, "等待数据...")
+
+        if display_mode == MIMO_MODE:
+            label, expiry = self._mimo_expiry()
+            days_left = _expiry_days_left(expiry)
+            warn = self.cfg.get("expiry_alert_enabled", True) and days_left is not None and days_left <= 3
+            p.setPen(QPen(ACCENT_RED if warn else DIM))
+            p.drawText(16, 109, f"{label} {_format_expiry(expiry)}")
+            p.setPen(QPen(TEXT_COLOR))
+            p.drawText(16, 124, self._mimo_renewal_text())
 
         # Update time / error (bottom right)
         status_y = 136 if display_mode == OVERVIEW_MODE else 134
@@ -2046,7 +2061,8 @@ class TokenWidget(QWidget):
             percent_text = self._format_overview_percent(raw_percent, configured)
             if idx == 0:
                 self._paint_supergpt_balance(p, cell_x + bar_w + DUAL_BAR_GAP, label_y, bar_y, bar_w, bar_h)
-                suffix = _format_overview_expiry(self.cfg.get("expiry_date", ""))
+                _, expiry = self._mimo_expiry()
+                suffix = _format_overview_expiry(expiry)
                 title_text = f"{name} {suffix}" if suffix else name
                 metrics = QFontMetrics(overview_font)
                 title_width = max(
@@ -2056,7 +2072,11 @@ class TokenWidget(QWidget):
                     label_rect.x(), label_rect.y(), title_width, label_rect.height()
                 )
                 p.setPen(QPen(TEXT_COLOR))
-                p.setFont(overview_font)
+                title_font = QFont(overview_font)
+                if metrics.horizontalAdvance(title_text) > title_width:
+                    title_font.setPointSize(8)
+                    metrics = QFontMetrics(title_font)
+                p.setFont(title_font)
                 p.drawText(
                     title_rect,
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,

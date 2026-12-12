@@ -1004,21 +1004,21 @@ class TestOverviewRowMetrics(unittest.TestCase):
 
 class TestOverviewExpiryRendering(unittest.TestCase):
     def _render_first_row(self, days_left=2, alert_enabled=True, row_width=500):
-        expiry_date = (datetime.now().date() + timedelta(days=days_left)).strftime("%Y-%m-%d")
+        end = (datetime.now() + timedelta(days=days_left)).replace(hour=0, minute=15)
         w = _make_widget(
             display_mode=OVERVIEW_MODE,
             mimo_configured=True,
-            expiry_date=expiry_date,
+            expiry_date=(end.date() + timedelta(days=10)).isoformat(),
             expiry_alert_enabled=alert_enabled,
         )
-        w._quota = _quota(425, 1000)
+        w._quota = _quota(425, 1000, period_end=end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
         painter = _OverviewPainter()
         def row_metrics(index):
             return 16, 38 + index * 34, 44 + index * 34, row_width if index == 0 else 228, 14
 
         with patch.object(TokenWidget, "_overview_row_metrics", side_effect=row_metrics):
             w._paint_overview(painter)
-        return w, expiry_date, painter
+        return w, end.date().isoformat(), painter
 
     @staticmethod
     def _first_row_records(painter):
@@ -1051,6 +1051,37 @@ class TestOverviewExpiryRendering(unittest.TestCase):
                 ]
                 self.assertEqual(title_records[0][2], TEXT_COLOR)
                 w.close()
+
+    def test_expiry_falls_back_on_error_and_recovers_with_auto_renewal(self):
+        today = datetime.now().date()
+        manual = (today + timedelta(days=17)).isoformat()
+        w = _make_widget(display_mode=OVERVIEW_MODE, mimo_configured=True, expiry_date=manual)
+        self.addCleanup(w.close)
+        error = {"ok": False, "error": "HTTP 503"}
+        end = (datetime.now() + timedelta(days=365)).replace(hour=0, minute=15)
+        data = _quota(0, 100, period_end=end.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+        for result, title, renewal in (
+            (error, "Mimo 17天", "未知"),
+            ({"ok": True, "data": {**data, "auto_renew": True}}, "Mimo 365天", "开"),
+            (error, "Mimo 17天", "未知"),
+            ({"ok": True, "data": {**data, "auto_renew": False}}, "Mimo 365天", "关"),
+            ({"ok": True, "data": data}, "Mimo 365天", "未知"),
+        ):
+            with self.subTest(title=title, renewal=renewal):
+                w._on_fetch_done(w._mimo_source, result)
+                painter = _OverviewPainter()
+                w._paint_overview(painter)
+                self.assertEqual(self._first_row_records(painter)[0][1], title)
+                self.assertIn(f"自动续费：{renewal}", w.toolTip())
+                self.assertIn(end.date().isoformat() if result["ok"] else manual, w.toolTip())
+                self.assertEqual(w.cfg["expiry_date"], manual)
+
+        w.cfg["expiry_date"] = ""
+        w._on_fetch_done(w._mimo_source, error)
+        painter = _OverviewPainter()
+        w._paint_overview(painter)
+        self.assertEqual(self._first_row_records(painter)[0][1], "Mimo")
+        self.assertIsNotNone(w._quota)
 
     def test_first_row_accepts_padded_and_unpadded_dates(self):
         for expiry_date in ("2099-09-25", "2099-9-25"):
@@ -1097,7 +1128,9 @@ class TestMimoTooltipLines(unittest.TestCase):
         self.assertIn("今日估算", joined)
         self.assertIn("账期（UTC）", joined)
         self.assertIn(w._quota["period"]["end_at"], joined)
-        self.assertIn("订阅到期（手填）: 2027-11-30", joined)
+        self.assertIn("账期结束（本地）", joined)
+        self.assertIn("自动续费：未知", joined)
+        self.assertNotIn("2027-11-30", joined)
         w.close()
 
     def test_no_plan(self):

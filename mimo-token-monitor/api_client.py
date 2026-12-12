@@ -59,10 +59,12 @@ def fetch_mimo_quota(api_key: str, region: str) -> dict:
         credits = {name: quota[name] for name in ("used_credits", "total_credits", "remaining_credits")}
         if any(type(value) is not int or value < 0 for value in credits.values()):
             raise ValueError
+        auto_renew = data.get("auto_renew")
         return {"ok": True, "error": None, "data": {
             "object": "token_plan", "plan_code": code,
             "period": {"start_at": period["start_at"], "end_at": period["end_at"]},
             "quota": credits,
+            "auto_renew": auto_renew if isinstance(auto_renew, bool) else None,
         }}
     except requests.exceptions.Timeout:
         reason = "MiMo 额度查询超时"

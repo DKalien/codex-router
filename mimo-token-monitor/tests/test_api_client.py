@@ -1,4 +1,3 @@
-import os
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +9,12 @@ from api_client import (
     parse_mimo_utc,
     parse_third_party_usage,
 )
+from usage_url import LOOPBACK_HTTP_ENV
+
+
+def _loopback_http(enabled: bool):
+    # 只替换 URL 校验模块看到的环境，避免 Windows 恢复整个环境时丢失 Git 的空值配置。
+    return patch("usage_url.os", environ={LOOPBACK_HTTP_ENV: "1" if enabled else ""})
 
 
 # Official example from /docs/zh-CN/api/asset/credits-get.
@@ -35,7 +40,7 @@ class TestMimoQuota(unittest.TestCase):
                 result = fetch_mimo_quota("tp-test", region)
                 self.assertTrue(result["ok"])
                 self.assertEqual(result["data"], {name: MIMO_SAMPLE[name] for name in
-                                                  ("object", "plan_code", "period", "quota")})
+                                                  ("object", "plan_code", "period", "quota", "auto_renew")})
                 end = parse_mimo_utc(result["data"]["period"]["end_at"])
                 self.assertEqual(end.tzinfo, timezone.utc)
                 self.assertEqual(end.astimezone(timezone(timedelta(hours=8))).isoformat(),
@@ -45,6 +50,23 @@ class TestMimoQuota(unittest.TestCase):
                     f"https://token-plan-{region}.xiaomimimo.com/v1/platform/token_plan",
                     headers={"api-key": "tp-test"}, timeout=10, allow_redirects=False)
                 session.get.return_value.__exit__.assert_called_once()
+
+    def test_auto_renew_accepts_only_booleans_and_keeps_quota_when_unknown(self):
+        sample = MIMO_SAMPLE.copy()
+        del sample["auto_renew"]
+        with patch("api_client.requests.Session") as factory:
+            response = factory.return_value.__enter__.return_value.get.return_value.__enter__.return_value
+            response.status_code = 200
+            for fields, expected in (
+                ({"auto_renew": True}, True), ({"auto_renew": False}, False),
+                ({}, None), ({"auto_renew": "false"}, None), ({"auto_renew": 1}, None),
+            ):
+                with self.subTest(fields=fields):
+                    response.json.return_value = {**sample, **fields}
+                    result = fetch_mimo_quota("tp-test", "cn")
+                    self.assertTrue(result["ok"])
+                    self.assertIs(result["data"]["auto_renew"], expected)
+                    self.assertEqual(result["data"]["quota"], sample["quota"])
 
     def test_reject_unknown_region_or_wrong_key_before_request(self):
         with patch("api_client.requests.Session") as factory:
@@ -284,8 +306,6 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
         response.close.assert_called_once()
 
     def test_invalid_urls_fail_before_any_request(self):
-        from usage_url import LOOPBACK_HTTP_ENV
-
         for base in (
             "http://example.test",
             "http://127.0.0.1",
@@ -297,9 +317,7 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
             "https://",
             "file:///tmp/secret-path",
         ):
-            with self.subTest(base=base), patch.dict(
-                os.environ, {LOOPBACK_HTTP_ENV: ""}
-            ), patch("api_client.requests.Session") as session:
+            with self.subTest(base=base), _loopback_http(False), patch("api_client.requests.Session") as session:
                 result = fetch_third_party_usage(base, "fake-secret-key")
                 self.assertFalse(result["ok"])
                 self.assertIn("URL 无效", result["error"])
@@ -309,8 +327,6 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
                 session.assert_not_called()
 
     def test_redirects_are_refused_and_never_followed(self):
-        from usage_url import LOOPBACK_HTTP_ENV
-
         body = b'{"rate_limits": [{"window": "7d", "limit": 100, "used": 1}]}'
         for status in (301, 302, 303, 307, 308):
             # 跨主机跳转：目标服务器请求数必须为 0，收不到 Bearer。
@@ -319,7 +335,7 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
                     with _LocalUsageServer(
                         status=status, location=f"{target.url}/v1/usage"
                     ) as entry:
-                        with patch.dict(os.environ, {LOOPBACK_HTTP_ENV: "1"}):
+                        with _loopback_http(True):
                             result = fetch_third_party_usage(
                                 entry.url, "fake-secret-key"
                             )
@@ -331,7 +347,7 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
             # 同主机跳转：若被跟随，同一服务器会计数到 2。
             with self.subTest(status=status, same_host=True):
                 with _SelfRedirectServer(status) as entry:
-                    with patch.dict(os.environ, {LOOPBACK_HTTP_ENV: "1"}):
+                    with _loopback_http(True):
                         result = fetch_third_party_usage(
                             entry.url, "fake-secret-key"
                         )
@@ -340,27 +356,21 @@ class TestThirdPartyUsageHardening(unittest.TestCase):
                     self.assertEqual(entry.requests, 1)
 
     def test_loopback_http_requires_explicit_opt_in(self):
-        from usage_url import LOOPBACK_HTTP_ENV
-
         body = b'{"rate_limits": [{"window": "7d", "limit": 100, "used": 1}]}'
         with _LocalUsageServer(body=body) as server:
-            with patch.dict(os.environ, {LOOPBACK_HTTP_ENV: ""}):
+            with _loopback_http(False):
                 result = fetch_third_party_usage(server.url, "fake-secret-key")
             self.assertFalse(result["ok"])
             self.assertIn("URL 无效", result["error"])
             self.assertEqual(server.requests, 0)
 
-            with patch.dict(os.environ, {LOOPBACK_HTTP_ENV: "1"}):
+            with _loopback_http(True):
                 result = fetch_third_party_usage(server.url, "fake-secret-key")
             self.assertTrue(result["ok"])
             self.assertEqual(server.requests, 1)
 
     def test_error_paths_never_expose_key(self):
-        from usage_url import LOOPBACK_HTTP_ENV
-
-        with _LocalUsageServer(status=500) as server, patch.dict(
-            os.environ, {LOOPBACK_HTTP_ENV: "1"}
-        ):
+        with _LocalUsageServer(status=500) as server, _loopback_http(True):
             result = fetch_third_party_usage(server.url, "fake-secret-key")
         self.assertFalse(result["ok"])
         self.assertNotIn("fake-secret-key", result["error"])

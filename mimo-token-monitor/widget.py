@@ -744,6 +744,9 @@ class TokenWidget(QWidget):
         self._claude_profile_menu_action: QAction | None = None
         self._gpt_route: str | None = None
         self._effective_gpt_route: str | None = None
+        self._route_direct = False
+        self._route_issue = ""
+        self._route_confirmed_at = ""
         self._router_poll_timer = QTimer(self)
         self._router_poll_timer.timeout.connect(self._refresh_router_state)
         self._worker: FetchWorker | None = None
@@ -924,7 +927,7 @@ class TokenWidget(QWidget):
         return lines
 
     def _build_overview_tooltip_lines(self) -> list:
-        lines = ["总览"]
+        lines = ["总览", f"主代理线路：{self._overview_route_text()[1]}"]
         lines.append(f"SuperGPT 余额: {self._supergpt_balance_text()}")
         if self._supergpt_balance is not None:
             layers, fraction = self._supergpt_balance_layers()
@@ -1396,14 +1399,48 @@ class TokenWidget(QWidget):
         self._router_menu_action.setText(f"路由控制（{state}）")
 
     def _set_gpt_route(self, route: str | None, effective_route: str | None = None):
-        previous = self._effective_gpt_route
         self._gpt_route = route if route in {"official", "wlb", "supergpt", "auto"} else None
         self._effective_gpt_route = (
             effective_route if effective_route in {"official", "wlb", "supergpt"} else None
         ) if self._gpt_route == "auto" else self._gpt_route
         for name, action in self._gpt_route_actions.items():
             action.setChecked(name == self._gpt_route)
-        if previous != self._effective_gpt_route:
+
+    def _overview_route_text(self) -> tuple[str, str]:
+        """总览短标签和悬停说明。确认时间只来自线路结果，与额度检查时间无关。"""
+        if self._effective_gpt_route is None:
+            if self._route_issue:
+                return "线路未知", f"线路未知（{self._route_issue}）"
+            if self._route_direct:
+                return "路由已关闭", "路由已关闭"
+            label = "自动 · 待定档" if self._gpt_route == "auto" else "线路待确认"
+            return label, label
+        if self._route_direct:
+            name = label = "官方直连"
+        else:
+            name = {"official": "GPT", "wlb": "WLB", "supergpt": "SuperGPT"}[self._effective_gpt_route]
+            mode = "自动" if self._gpt_route == "auto" else "手动"
+            label = f"{mode} · {name}"
+        if self._route_issue:
+            return f"上次 · {name}", f"{self._route_issue}，上次确认 {self._route_confirmed_at}（{label}）"
+        return label, f"{label}（{self._route_confirmed_at} 确认）"
+
+    def _apply_route_result(self, result: router_control.RouterResult, *, polling: bool):
+        previous = self._overview_route_text()[0]
+        # 仅后台查询失败或未就绪时保留勾选和高亮。明确关闭、自动待定档均取代旧线路。
+        if polling and not result.ok:
+            self._route_issue = "查询失败"
+        elif polling and result.gpt_route is None and result.route_enabled is not False:
+            self._route_issue = "路由未就绪" if result.route_enabled else "路由状态未知"
+        else:
+            self._route_issue = ""
+            self._route_direct = result.ok and result.route_enabled is False
+            self._set_gpt_route(result.gpt_route if result.ok else None, result.gpt_effective_route)
+            self._route_confirmed_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S") if self._effective_gpt_route else ""
+        if self.cfg.get("display_mode") == OVERVIEW_MODE:
+            self._apply_overview_tooltip_if_needed()
+        # 主动操作已由 _set_router_status 触发重绘。轮询恢复到同一线路时也要去掉历史标记。
+        if polling and previous != self._overview_route_text()[0]:
             self.update()
 
     def _refresh_router_state(self):
@@ -1429,9 +1466,7 @@ class TokenWidget(QWidget):
     def _on_router_status_done(self, result: router_control.RouterResult):
         self._finish_router_worker()
         self._set_router_state(result.route_enabled if result.ok else None)
-        # 状态可读但路由未就绪时，也保留上次确认的线路。
-        if result.ok and result.gpt_route is not None:
-            self._set_gpt_route(result.gpt_route, result.gpt_effective_route)
+        self._apply_route_result(result, polling=True)
         if self._queued_router_operation is not None:
             operation = self._queued_router_operation
             self._queued_router_operation = None
@@ -1452,6 +1487,7 @@ class TokenWidget(QWidget):
             return
         self._router_status = ""
         self._router_status_ok = None
+        self._apply_overview_tooltip_if_needed()
         self.update()
 
     def _start_router_operation(self, operation: str):
@@ -1505,13 +1541,9 @@ class TokenWidget(QWidget):
             self._set_router_state(result.route_enabled)
         elif not result.ok:
             self._set_router_state(None)
-        self._set_gpt_route(
-            result.gpt_route if result.ok else None,
-            result.gpt_effective_route if result.ok else None,
-        )
-
         summary = result.message or ("路由操作成功" if result.ok else "路由操作失败")
         self._set_router_status(summary, result.ok, clear_after=5000)
+        self._apply_route_result(result, polling=False)
 
         message = result.message
         if result.detail:
@@ -1713,6 +1745,13 @@ class TokenWidget(QWidget):
         update_text = f"检查于 {self._last_update}"
         update_x = max(16, self.width() - 16 - p.fontMetrics().horizontalAdvance(update_text))
         status_text = self._router_status or self._last_error
+        status_x = 16
+        if self.cfg.get("display_mode") == OVERVIEW_MODE:
+            label, _ = self._overview_route_text()
+            if not status_text or (self._route_issue and self._effective_gpt_route):
+                p.setPen(QPen(ACCENT_YELLOW if self._route_issue else DIM))
+                p.drawText(status_x, status_y, label)
+                status_x += p.fontMetrics().horizontalAdvance(label) + 6
         if status_text:
             status_color = (
                 ACCENT_GREEN
@@ -1724,13 +1763,13 @@ class TokenWidget(QWidget):
                 else ACCENT_RED
             )
             p.setPen(QPen(status_color))
-            error_width = max(0, update_x - 22)
+            error_width = max(0, update_x - status_x - 6)
             error_text = p.fontMetrics().elidedText(
                 status_text,
                 Qt.TextElideMode.ElideRight,
                 error_width,
             )
-            p.drawText(16, status_y, error_text)
+            p.drawText(status_x, status_y, error_text)
         p.setPen(QPen(DIM))
         p.drawText(update_x, status_y, update_text)
 
@@ -1931,6 +1970,7 @@ class TokenWidget(QWidget):
         save_config(self.cfg)
         self._refresh_error_state()
         self._apply_size_for_mode(mode)
+        self._apply_overview_tooltip_if_needed()
         self._do_fetch()
         self.update()
 

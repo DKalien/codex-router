@@ -118,6 +118,9 @@ class _OverviewPainter:
     def setFont(self, font):
         self._font = QFont(font)
 
+    def fontMetrics(self):
+        return QFontMetrics(self._font)
+
     def setBrush(self, brush):
         self._brush = brush
 
@@ -1680,6 +1683,111 @@ class TestOverviewRenderSmoke(unittest.TestCase):
 
 
 class TestRouterStatusDisplay(unittest.TestCase):
+    def test_overview_tracks_auto_route_and_marks_only_unconfirmed_highlights(self):
+        w = _make_widget(display_mode=OVERVIEW_MODE)
+        self.addCleanup(w.close)
+        w._last_update = "08:00:00"
+        failure = RouterResult(False, "查询失败", "内部诊断详情")
+        unready = RouterResult(True, "路由未就绪", route_enabled=True)
+        direct = RouterResult(True, "官方直连", route_enabled=False, gpt_route="official")
+
+        def auto(route):
+            return RouterResult(True, "自动", route_enabled=True, gpt_route="auto",
+                                gpt_effective_route=route)
+
+        cases = (
+            (failure, "线路未知", None, None, "查询失败"),
+            (auto(None), "自动 · 待定档", "auto", None, "待定档"),
+            (auto("wlb"), "自动 · WLB", "auto", "WLB", "自动 · WLB"),
+            (auto("official"), "自动 · GPT", "auto", "GPT", "自动 · GPT"),
+            (auto("supergpt"), "自动 · SuperGPT", "auto", "API余额", "自动 · SuperGPT"),
+            (failure, "上次 · SuperGPT", "auto", "API余额", "查询失败"),
+            (unready, "上次 · SuperGPT", "auto", "API余额", "未就绪"),
+            (auto("supergpt"), "自动 · SuperGPT", "auto", "API余额", "自动 · SuperGPT"),
+            (failure, "上次 · SuperGPT", "auto", "API余额", "查询失败"),
+            (direct, "官方直连", "official", "GPT", "官方直连"),
+            (failure, "上次 · 官方直连", "official", "GPT", "查询失败"),
+            (auto("wlb"), "自动 · WLB", "auto", "WLB", "自动 · WLB"),
+            (auto(None), "自动 · 待定档", "auto", None, "待定档"),
+        )
+        with patch("widget.RouterWorker") as worker, patch("widget.save_config") as save:
+            for result, label, mode, green, detail in cases:
+                with self.subTest(label=label, detail=detail):
+                    w._on_router_status_done(result)
+                    checked = [k for k, a in w._gpt_route_actions.items() if a.isChecked()]
+                    self.assertEqual(checked, [mode] if mode else [])
+                    painter = _OverviewPainter()
+                    w._paint_overview(painter)
+                    titles = [t.split()[0] for _, t, c, *_ in painter.text_records
+                              if t.startswith(("WLB", "GPT", "API余额")) and c == ACCENT_GREEN]
+                    self.assertEqual(titles, [green] if green else [])
+                    footer = _OverviewPainter()
+                    w._paint_refresh_status(footer, 136)
+                    self.assertEqual([r[1] for r in footer.text_records], [label, "检查于 08:00:00"])
+                    self.assertIn(detail, w.toolTip())
+                    self.assertIn(detail, w._tray_icon.toolTip())
+                    self.assertNotIn("内部诊断详情", w.toolTip())
+                    self.assertEqual("上次确认" in w.toolTip(), label.startswith("上次"))
+            worker.assert_not_called()
+            save.assert_not_called()
+
+    def test_last_confirmation_survives_retries_and_quota_refresh_without_new_queries(self):
+        class Clock(datetime):
+            now = Mock(return_value=datetime(2026, 12, 12, 23, 59, 58))
+
+        with patch("widget.QSystemTrayIcon.isSystemTrayAvailable", return_value=True):
+            w = _make_widget(display_mode=OVERVIEW_MODE)
+        self.addCleanup(w.close)
+        w.update = Mock()
+        live = RouterResult(True, "已开启", route_enabled=True, gpt_route="wlb")
+        with (patch("widget.datetime", Clock), patch("widget.RouterWorker") as worker,
+              patch("widget.QTimer.singleShot") as retry, patch.object(w, "_do_fetch") as fetch):
+            w._on_router_status_done(live)
+            Clock.now.return_value = datetime(2026, 12, 13, 0, 1, 30)
+            w.update.reset_mock()
+            for _ in range(2):
+                w._on_router_status_done(RouterResult(False, "失败"))
+            w.update.assert_called_once()
+            w._on_gpt_fetch_done({"ok": False, "error": "超时"})
+            self.assertIn("上次确认 2026-12-12 23:59:58（手动 · WLB）", w.toolTip())
+            painter = _OverviewPainter()
+            w._paint_refresh_status(painter, 136)
+            self.assertEqual([r[1] for r in painter.text_records],
+                             ["上次 · WLB", "GPT: 超时", "检查于 00:01:30"])
+            self.assertEqual([r[2] for r in painter.text_records], [ACCENT_YELLOW, ACCENT_RED, DIM])
+            w.update.reset_mock()
+            w._on_router_status_done(live)
+            w.update.assert_called_once()
+            self.assertNotIn("上次确认", w.toolTip())
+            self.assertIn("2026-12-13 00:01:30", w.toolTip())
+            self.assertEqual(w._router_poll_timer.interval(), 30_000)
+            self.assertFalse(w._router_poll_timer.isActive())
+            worker.assert_not_called()
+            retry.assert_not_called()
+            fetch.assert_not_called()
+
+    def test_disable_and_reenable_do_not_reuse_a_stale_route(self):
+        w = _make_widget(display_mode=OVERVIEW_MODE)
+        self.addCleanup(w.close)
+        w._tray_icon.showMessage = Mock()
+        w._on_router_status_done(RouterResult(True, "自动", gpt_route="auto", gpt_effective_route="wlb"))
+        w._on_router_status_done(RouterResult(False, "失败"))
+        # 关闭命令只确认开关，下一次状态查询才会返回官方直连。
+        w._on_router_operation_done(RouterResult(True, "已关闭", route_enabled=False))
+        w._clear_router_status()
+        self.assertIn("主代理线路：路由已关闭", w.toolTip())
+        self.assertIsNone(w._effective_gpt_route)
+        self.assertFalse(any(a.isChecked() for a in w._gpt_route_actions.values()))
+        w._on_router_status_done(RouterResult(True, "官方直连", route_enabled=False, gpt_route="official"))
+        self.assertEqual(w._effective_gpt_route, "official")
+        w._on_router_operation_done(RouterResult(True, "已开启", route_enabled=True))
+        w._clear_router_status()
+        self.assertNotIn("官方直连", w.toolTip())
+        self.assertIn("线路待确认", w.toolTip())
+        w._on_router_status_done(RouterResult(True, "已开启", route_enabled=True, gpt_route="supergpt"))
+        self.assertIn("手动 · SuperGPT", w.toolTip())
+        self.assertTrue(w._gpt_route_actions["supergpt"].isChecked())
+
     def test_supergpt_menu_triggers_route_and_only_checks_confirmed_status(self):
         w = _make_widget()
         try:

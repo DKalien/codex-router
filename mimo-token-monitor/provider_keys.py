@@ -23,10 +23,20 @@ def provider_label(provider: str) -> str:
     """供应商展示名（WLB / SuperGPT），用于脱敏后的状态消息。"""
     return _PROVIDERS[provider][0]
 
+
 def env_override(provider: str) -> str:
     """返回环境变量覆盖值（仅查询变量，不读取文件）。"""
     _, env_name, _ = _PROVIDERS[provider]
     return os.environ.get(env_name, "").strip()
+
+
+def router_directories():
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    state = Path(os.environ.get("MODEL_ROUTER_STATE_DIR")
+                 or os.environ.get("CODEX_ROUTER_STATE_DIR")
+                 or os.environ.get("KIMI_CODEX_STATE_DIR") or codex_home / "codex-router")
+    return codex_home, state
+
 
 def read_persistent_key(provider: str) -> str:
     """只读取 Router 持久存储中的密钥（跳过环境变量覆盖）。
@@ -34,10 +44,7 @@ def read_persistent_key(provider: str) -> str:
     迁移旧配置时用于比对现状：值不同不得静默覆盖。
     """
     label, _, filename = _PROVIDERS[provider]
-    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    state = Path(os.environ.get("MODEL_ROUTER_STATE_DIR")
-                 or os.environ.get("CODEX_ROUTER_STATE_DIR")
-                 or os.environ.get("KIMI_CODEX_STATE_DIR") or codex_home / "codex-router")
+    codex_home, state = router_directories()
     for directory in (state, codex_home / "kimi-router", codex_home / "kimi-proxy"):
         secret = directory / filename
         try:

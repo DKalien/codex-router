@@ -30,6 +30,8 @@ import router_control
 import snapshot_writer
 import supergpt_balance
 import usage_url
+import usage_history
+from usage_dialog import UsageDialog
 import window_snap
 
 SNAP_THRESHOLD = 15  # px, 距屏幕边缘多少像素内触发吸附
@@ -106,38 +108,7 @@ def _format_overview_expiry(expiry_date) -> str:
 
 
 def _parse_reset_datetime(reset_at, reset_after=None, *, now=None):
-    """Parse an ISO/Unix reset time, falling back to a relative delay."""
-    parsed = reset_at if isinstance(reset_at, datetime) else None
-    if parsed is None and isinstance(reset_at, (int, float)) and not isinstance(reset_at, bool):
-        try:
-            parsed = datetime.fromtimestamp(float(reset_at), timezone.utc)
-        except (OSError, OverflowError, ValueError):
-            parsed = None
-    if parsed is None:
-        raw_value = str(reset_at or "").strip()
-        if raw_value:
-            try:
-                parsed = datetime.fromisoformat(raw_value.replace("Z", "+00:00"))
-            except ValueError:
-                try:
-                    parsed = datetime.fromtimestamp(float(raw_value), timezone.utc)
-                except (OSError, OverflowError, ValueError):
-                    parsed = None
-    if parsed is not None:
-        try:
-            return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
-        except (OverflowError, OSError, ValueError):
-            pass
-
-    try:
-        seconds = float(reset_after)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    if now is None:
-        now = datetime.now()
-    return now + timedelta(seconds=seconds)
+    return usage_history.parse_reset(reset_at, reset_after, now=now or datetime.now())
 
 
 def _reset_parts(window):
@@ -230,6 +201,7 @@ class ThirdPartyFetchWorker(QThread):
         super().__init__()
         self.base_url = base_url
         self.window = window
+        self.series = usage_history.new_series()
 
     def run(self):
         configured = None
@@ -243,6 +215,7 @@ class ThirdPartyFetchWorker(QThread):
             result = {"ok": False, "data": None, "error": str(exc)}
         except Exception:
             result = {"ok": False, "data": None, "error": "WLB 用量查询失败"}
+        usage_history.record_result(usage_history.WLB, result, self.series)
         result["key_configured"] = configured
         self.finished.emit(result)
 
@@ -253,9 +226,11 @@ class GPTFetchWorker(QThread):
     def __init__(self, session_cookie=""):
         super().__init__()
         self.session_cookie = session_cookie
+        self.series = usage_history.new_series()
 
     def run(self):
         result = api_client.fetch_gpt_weekly_usage(self.session_cookie)
+        usage_history.record_result(usage_history.OFFICIAL, result, self.series)
         self.finished.emit(result)
 
 
@@ -265,6 +240,7 @@ class SuperGPTBalanceWorker(QThread):
     def __init__(self, parent=None, *, base_url=""):
         super().__init__(parent)
         self.base_url = base_url
+        self.series = usage_history.new_series()
 
     def run(self):
         if self.isInterruptionRequested():
@@ -274,6 +250,7 @@ class SuperGPTBalanceWorker(QThread):
         except Exception:
             result = {"ok": False, "balance": None, "currency": None, "error": "SuperGPT 余额查询失败"}
         if not self.isInterruptionRequested():
+            usage_history.record_result(usage_history.SUPER, result, self.series)
             self.result_ready.emit(result)
 
 
@@ -711,6 +688,9 @@ class TokenWidget(QWidget):
         super().__init__()
         self.cfg = cfg
         self._exit_callback = exit_callback
+        self._usage_series = usage_history.new_series()
+        self._usage_errors = {}
+        self._usage_dialog = None
         self._exit_requested = False
         self._restart_requested = False
         self._drag_pos: QPoint | None = None
@@ -1045,6 +1025,7 @@ class TokenWidget(QWidget):
         refresh_act = QAction("刷新", self)
         refresh_act.triggered.connect(self._do_fetch)
         tray_menu.addAction(refresh_act)
+        tray_menu.addAction("Token 与额度分析…", self._open_usage)
 
         self._setup_claude_profile_menu(tray_menu)
 
@@ -2335,6 +2316,7 @@ class TokenWidget(QWidget):
             self,
             base_url=self.cfg.get("supergpt_base_url", ""),
         )
+        self._supergpt_worker.series = self._usage_series
         self._supergpt_worker.result_ready.connect(self._on_supergpt_balance_done)
         self._supergpt_worker.finished.connect(self._finish_supergpt_worker)
         self._supergpt_worker.start()
@@ -2349,6 +2331,7 @@ class TokenWidget(QWidget):
     def _on_supergpt_balance_done(self, result: dict):
         if self._exit_requested:
             return
+        self._usage_errors["SuperGPT"] = result.get("history_error")
         if result.get("ok") and result.get("balance") is not None:
             self._supergpt_balance = result
             self._supergpt_error = ""
@@ -2376,6 +2359,7 @@ class TokenWidget(QWidget):
             })
             return
         self._tp_worker = ThirdPartyFetchWorker(base_url)
+        self._tp_worker.series = self._usage_series
         self._tp_worker.finished.connect(self._on_third_party_fetch_done)
         self._tp_worker.start()
 
@@ -2383,6 +2367,7 @@ class TokenWidget(QWidget):
         """Handle third-party usage fetch result."""
         if self._exit_requested:
             return
+        self._usage_errors["WLB"] = result.get("history_error")
         if result.get("key_configured") is not None:
             self._tp_key_configured = result["key_configured"]
         if result.get("ok"):
@@ -2405,6 +2390,7 @@ class TokenWidget(QWidget):
             return
         session_cookie = self.cfg.get("gpt_session_cookie", "")
         self._gpt_worker = GPTFetchWorker(session_cookie)
+        self._gpt_worker.series = self._usage_series
         self._gpt_worker.finished.connect(self._on_gpt_fetch_done)
         self._gpt_worker.start()
 
@@ -2412,6 +2398,7 @@ class TokenWidget(QWidget):
         """Handle GPT weekly usage fetch result."""
         if self._exit_requested:
             return
+        self._usage_errors["官方"] = result.get("history_error")
         if result.get("ok"):
             data = result.get("data")
             if isinstance(data, dict) and data.get("source") == "local_jsonl":
@@ -2606,6 +2593,8 @@ class TokenWidget(QWidget):
             return
         self._restart_requested = restart
         self._exit_requested = True
+        if self._usage_dialog:
+            self._usage_dialog.stop()
         self.setEnabled(False)
         self._timer.stop()
         self._daily_timer.stop()
@@ -2630,6 +2619,7 @@ class TokenWidget(QWidget):
         refresh_act = QAction("刷新", self)
         refresh_act.triggered.connect(self._do_fetch)
         menu.addAction(refresh_act)
+        menu.addAction("Token 与额度分析…", self._open_usage)
 
         settings_act = QAction("设置", self)
         settings_act.triggered.connect(self._open_settings)
@@ -2814,6 +2804,28 @@ class TokenWidget(QWidget):
             )
 
     # ── Actions ─────────────────────────────────────────────────
+    def usage_warnings(self):
+        for label, error in self._usage_errors.items():
+            if error:
+                yield f"{label} {error}"
+        for label, error in (("WLB", self._tp_error), ("SuperGPT", self._supergpt_error),
+                             ("官方", self._gpt_error)):
+            if error:
+                yield f"{label} 最近查询未取得实时数据"
+        if self.cfg.get("display_mode") != OVERVIEW_MODE:
+            yield "切到总览可定时采集全部线路"
+
+    def _open_usage(self):
+        if self._exit_requested:
+            return
+        if self._usage_dialog is None:
+            self._usage_dialog = UsageDialog(self)
+        dialog = self._usage_dialog
+        dialog.showNormal()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.reload()
+
     def _open_settings(self):
         if self._exit_requested:
             return
@@ -2826,6 +2838,7 @@ class TokenWidget(QWidget):
             if "mimo_quota_baseline" in self.cfg:
                 updated["mimo_quota_baseline"] = self.cfg["mimo_quota_baseline"]
             self.cfg = updated
+            self._usage_series = usage_history.new_series()
             save_config(self.cfg)
             self.setWindowOpacity(self.cfg.get("opacity", 0.85))
             self.update()

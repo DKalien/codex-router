@@ -84,6 +84,30 @@ WLB 和 SuperGPT 查询每次刷新读取与 Router 共用的密钥；设置保�
 共享存储缺少 Key 时才写入旧值，值冲突时由用户选择，迁移只写入密钥并保留原供应商启用状态。
 成功项清理旧字段，失败项保留供重试并提示错误。
 
+Router 的 `usage-events.jsonl` 继续按实际转发的服务商和模型记账。JSON、SSE 和第三方摘要
+共用 `normalizeTokenUsage`。可选字段 `cachedInputTokens`、`cacheWriteInputTokens`、
+`reasoningOutputTokens` 记录上游明确给出的读缓存、写缓存、推理子项，零值保留，缺项不补。
+输入或输出缺项时添加 `partialUsage`，不把不完整用量纳入费用计算。响应字节和自动选路不受影响。
+普通 Responses 计量可额外记录 cacheStage。Router 在进程内根据实际线路、模型与线程标识（缺失时用 prompt_cache_key）
+保留最近 4096 组的摘要。成功且有输入的首个零命中观测记为 load，后续零命中记为 miss，有读取记为 reuse。
+日志中不写入会话键或摘要。无此标记时，分析仅将明确的正读取归入复用，零读取不推断首轮。
+
+Responses 和压缩请求的计量事件还记录速度枚举。Router 仅读取请求和 JSON / SSE 响应中的
+[`service_tier`（服务档位）](https://developers.openai.com/api/reference/resources/responses/methods/create)，
+不注入、不改写该字段。明确回报的档位优先，SSE 可以分别回报档位与用量。第三方摘要取自真实上游，
+不从 Router 合成的压缩响应推测。自动降级和手动回退各记一次线路尝试，内部重试次数仍记在 `retries`。
+
+| 计量字段 | 含义 |
+| --- | --- |
+| `requestedSpeed` | 请求的 `fast` / `priority` 映射为 `fast`，`standard` / `default` 映射为 `standard`。省略为 `implicit`，显式自动或 null 为 `auto`。其他档位记为 `other` 或 `unknown` |
+| `responseSpeed` | 上游响应的归一化档位，缺项时不写。明确的服务端降档覆盖请求档位 |
+| `speed` | 最终统计分组 `fast`、`standard` 或 `unknown` |
+| `speedSource` | `response` 表示上游回报，`request` 表示仅有请求依据，`implicit` 表示按 Codex 默认标准速度推断，`unknown` 表示不可判定 |
+
+上游未回报明确档位时，`auto` 请求不强行归入标准。Flex、Scale、Ultrafast 等不合并进快速。
+不从耗时、当前设置或本地会话反推速度，不写入原始档位字符串。旧日志不回填。
+监控器独立读取日志，以额度快照区间对账，详见[统计分析说明](../mimo-token-monitor/README.md#token-与额度分析)。
+
 合并布局默认跳过启动代码同步。托盘「检查并更新代码…」先展示 Router 核心和监控器的变更范围，
 确认后核对远端提交 SHA，并仅在干净工作区执行快进更新。
 

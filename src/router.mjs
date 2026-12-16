@@ -50,11 +50,13 @@ import {
 import { resolveProviderCredential } from "./provider-credentials.mjs";
 import {
   estimateInputTokens,
+  responseSpeedFromPayload,
   ResponseUsageTransform,
+  serviceSpeed,
   tokenUsageFromPayload,
 } from "./response-usage.mjs";
 import { fetchWithRetry, sleep } from "./upstream-retry.mjs";
-import { activityMetadataFromHeaders } from "./codex-session-names.mjs";
+import { activityMetadataFromHeaders, threadIdFromHeaders } from "./codex-session-names.mjs";
 import { isUsageExhausted, sanitizeUpstreamText, translateGatewayError } from "./error-translation.mjs";
 import { createAutoRouteController } from "./auto-route.mjs";
 import { writeAutoRouteStatus } from "./auto-route-state.mjs";
@@ -665,9 +667,11 @@ function extractResponseText(payload) {
 
 // 部分中转即使 stream=false 也返回 SSE：成功时取最终 response 事件，
 // 失败时把 error 事件作为上游错误体交回调用方统一脱敏，避免解析崩溃。
-function parseCompactResponse(bytes) {
+function parseCompactResponse(bytes, telemetry) {
   try {
-    return JSON.parse(bytes.toString("utf8"));
+    const payload = JSON.parse(bytes.toString("utf8"));
+    if (telemetry) telemetry.responseSpeed = responseSpeedFromPayload(payload);
+    return payload;
   } catch {
     let parsed;
     let failure;
@@ -684,6 +688,7 @@ function parseCompactResponse(bytes) {
         }
       }
       const payload = parseSseEvent(event);
+      if (telemetry) telemetry.responseSpeed = responseSpeedFromPayload(payload, telemetry.responseSpeed);
       const types = [eventType, payload?.type];
       const status = payload?.response?.status;
       // 已报告的失败不能被同一上游流后续的完成事件覆盖。
@@ -775,7 +780,8 @@ async function summarize(request, payload, route, signal, search) {
     }
     throw error;
   }
-  const parsed = parseCompactResponse(bytes);
+  const telemetry = {};
+  const parsed = parseCompactResponse(bytes, telemetry);
   if (parsed?.error) {
     // SSE 错误事件没有 HTTP 状态码，按上游失败返回，交给统一翻译与脱敏。
     return { ok: false, status: 502, bodyText: JSON.stringify({ error: parsed.error }), credential };
@@ -788,7 +794,7 @@ async function summarize(request, payload, route, signal, search) {
     };
   }
   // The bounded completed response supplies usage even for streaming summaries.
-  const usage = tokenUsageFromPayload(parsed);
+  const usage = { ...tokenUsageFromPayload(parsed), ...telemetry };
   return { ok: true, summary, input: originalInput, usage };
 }
 
@@ -893,6 +899,22 @@ async function handleResponses(request, response, requestUrl) {
   let usageTransform;
   let usage;
   let estimatedInputTokens;
+  let contextKey;
+  let requestedSpeed;
+  let attemptOpen = false;
+  // 一次跨线路重发可产生多条记录。每次只结算一次，档位来自对应上游。
+  const meter = (event) => {
+    if (!attemptOpen) return;
+    attemptOpen = false;
+    recordUsageEvent({
+      model: route?.slug || requestedModel,
+      provider: route ? canonicalProviderId(route.provider) : "openai",
+      durationMs: Date.now() - startedAt,
+      requestedSpeed,
+      responseSpeed: usageTransform?.responseSpeed(),
+      ...event,
+    });
+  };
   request.once("aborted", () => {
     clientGone = true;
     controller.abort();
@@ -909,7 +931,9 @@ async function handleResponses(request, response, requestUrl) {
     const body = await decodeBody(encoded, request.headers["content-encoding"]);
     const payload = parseBody(body);
     requestedModel = typeof payload.model === "string" ? payload.model : "";
+    requestedSpeed = serviceSpeed(payload.service_tier) ?? (Object.hasOwn(payload, "service_tier") ? "auto" : "implicit");
     const activityMetadata = activityMetadataFromHeaders(request.headers);
+    contextKey = threadIdFromHeaders(request.headers) ?? payload.prompt_cache_key;
     const nativeGpt = requestedModel.startsWith("gpt-") && !MODEL_BY_SLUG.has(requestedModel);
     let autoMode = false;
     const requiresOfficial = activityMetadata.isSubagent || hasEncryptedCollaboration(payload.input);
@@ -1080,6 +1104,7 @@ async function handleResponses(request, response, requestUrl) {
       }
       activity.setRoute({ provider: route ? canonicalProviderId(route.provider) : "openai", model: route?.slug || requestedModel, ...activityMetadata });
       if (route && providerForModel(route).compatibility?.summarizeCompaction && (compactV1 || compactV2)) {
+        attemptOpen = true;
         const compaction = await handleRoutedCompaction(
           request,
           response,
@@ -1092,13 +1117,7 @@ async function handleResponses(request, response, requestUrl) {
         // Compaction used to return here without metering or logging, so neither
         // a successful nor a failed one appeared anywhere in the router's own
         // telemetry. Mirror the ordinary request path exactly.
-        recordUsageEvent({
-          model: route.slug,
-          provider: canonicalProviderId(route.provider),
-          status: compaction.status,
-          durationMs: Date.now() - startedAt,
-          ...compaction.usage,
-        });
+        meter({ status: compaction.status, ...compaction.usage });
         if (!QUIET) {
           console.error(
             `[codex-router] model=${requestedModel || "unknown"} provider=${route.provider} status=${compaction.status}`,
@@ -1152,6 +1171,8 @@ async function handleResponses(request, response, requestUrl) {
       // attempt replays the identical bytes under the identical encoding. Nothing
       // here consumes a stream, which is what makes the request replayable at
       // all.
+      attemptOpen = true;
+      upstreamRetries = undefined;
       ({ response: upstream, retries } = await fetchWithRetry(
         target,
         {
@@ -1191,12 +1212,7 @@ async function handleResponses(request, response, requestUrl) {
       // Native traffic passes through untouched: OpenAI errors are already clear.
       if (route && !upstream.ok) {
         const bodyText = await readResponseTextLimited(upstream, MAX_UPSTREAM_ERROR_BYTES, { signal: controller.signal });
-        recordUsageEvent({
-          model: route.slug,
-          provider: canonicalProviderId(route.provider),
-          status: upstream.status,
-          durationMs: Date.now() - startedAt,
-        });
+        meter({ status: upstream.status, retries: upstreamRetries });
         if (await advanceAutomatic(upstream.status, bodyText) || await fallbackToOfficial(upstream.status, bodyText)) continue;
         writeRoutedError(response, upstream.status, bodyText, route, upstream.headers.get("retry-after"), credential);
         if (!QUIET) console.error(`[codex-router] model=${requestedModel || "unknown"} provider=${route.provider} status=${upstream.status}`);
@@ -1205,7 +1221,7 @@ async function handleResponses(request, response, requestUrl) {
       if (autoMode && !route && !upstream.ok) {
         const bytes = await readResponseBody(upstream, { maxBytes: MAX_UPSTREAM_ERROR_BYTES, signal: controller.signal });
         if (await advanceAutomatic(upstream.status, bytes.toString("utf8"))) {
-          recordUsageEvent({ model: requestedModel, provider: "openai", status: upstream.status, durationMs: Date.now() - startedAt });
+          meter({ model: requestedModel, provider: "openai", status: upstream.status });
           continue;
         }
         upstream = new Response(bytes, { status: upstream.status, statusText: upstream.statusText, headers: upstream.headers });
@@ -1240,14 +1256,12 @@ async function handleResponses(request, response, requestUrl) {
     // absorbed it", both of which otherwise record a plain 200;
     // `estimatedInputTokens` separates a count the provider sent from one the
     // router had to invent. Neither is inferable from the rest of the event.
-    recordUsageEvent({
-      model: route?.slug || requestedModel,
-      provider: route ? canonicalProviderId(route.provider) : "openai",
+    meter({
       status: clientWalkedAway ? 0 : upstream.status,
-      durationMs: Date.now() - startedAt,
       retries: upstreamRetries,
       ...usage,
       estimatedInputTokens,
+      contextKey,
     });
     if (!QUIET) {
       // The substitution is named in the log line as well as the usage event:
@@ -1266,39 +1280,23 @@ async function handleResponses(request, response, requestUrl) {
     estimatedInputTokens = usageTransform?.substitutedInputTokens();
     if (!route && clientGone && usageTransform?.completedResponseObserved() === true) {
       const status = upstreamStatus ?? response.statusCode;
-      recordUsageEvent({
-        model: requestedModel,
-        provider: "openai",
+      meter({
         status,
-        durationMs: Date.now() - startedAt,
         retries: upstreamRetries,
         ...usage,
         estimatedInputTokens,
+        contextKey,
       });
       activity.finish(status);
       return;
     }
     if (clientWalkedAway) {
-      recordUsageEvent({
-        model: route?.slug || requestedModel,
-        provider: route ? canonicalProviderId(route.provider) : "openai",
-        status: 0,
-        durationMs: Date.now() - startedAt,
-        retries: upstreamRetries,
-      });
+      meter({ status: 0, retries: upstreamRetries });
       activity.finish(0);
       return;
     }
-    if (response.headersSent && response.statusCode < 400) {
-      recordUsageEvent({
-        model: route?.slug || requestedModel,
-        provider: route ? canonicalProviderId(route.provider) : "openai",
-        status: 502,
-        durationMs: Date.now() - startedAt,
-        retries: upstreamRetries,
-        streamAborted: true,
-      });
-    }
+    const streamAborted = response.headersSent && response.statusCode < 400;
+    meter({ status: streamAborted ? 502 : httpErrorStatus(error), retries: upstreamRetries, streamAborted });
     activity.finish(500);
     throw error;
   } finally {

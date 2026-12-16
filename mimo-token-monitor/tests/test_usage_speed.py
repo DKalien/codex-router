@@ -1,0 +1,293 @@
+"""三线路速度计量、区间归属与界面。只用临时日志、合成账单及离屏窗口。"""
+import json
+import os
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
+from decimal import Decimal as D
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtWidgets import QApplication, QDialog, QWidget
+
+from usage_analysis import ASTRA, Report, analyze, periods
+from usage_dialog import UsageDialog
+from usage_events import Event, _event
+from usage_history import DAY, OFFICIAL, SUPER, WLB, Sample, save_samples
+from usage_speed import speed_rows
+from usage_value import PLUS, PRO, WEEKS, plan_settings
+
+
+def event(at, speed="fast", provider=OFFICIAL, model=ASTRA[1], read=0):
+    return Event(at, provider, model, 516, 5, 521, read, 0, speed=speed, requested_speed=speed,
+                 speed_source="response" if speed != "unknown" else "unknown")
+
+
+def snap(at, value, provider=OFFICIAL, plan=PRO):
+    return Sample(at, provider, 0 if provider == SUPER else 7 * DAY, value, 100,
+                  {OFFICIAL: "%", SUPER: "USD", WLB: "额度"}[provider], 10000,
+                  "local_codex_auth" if provider == OFFICIAL else "live", plan if provider == OFFICIAL else "", "one")
+
+
+def build(events, points=()):
+    events = sorted(events, key=lambda e: e.at)
+    return Report(events, periods(events, points), [], periods(events, points, individual=True))
+
+
+def rows(events, points=(), cfg=None, rates=None):
+    return speed_rows(build(events, points), rates or {}, plan_settings(cfg))
+
+
+class SpeedTest(unittest.TestCase):
+    def test_log_precedence_and_untrusted_values(self):
+        raw = dict(provider=SUPER, model=SUPER + "/" + ASTRA[1], inputTokens=2, outputTokens=3,
+                   totalTokens=5, cachedInputTokens=0, status=200)
+        for patch_data, speed, source in [
+            ({}, "unknown", "unknown"),
+            (dict(requestedSpeed="fast"), "fast", "request"),
+            (dict(requestedSpeed="standard", responseSpeed="auto"), "standard", "request"),
+            (dict(requestedSpeed="implicit"), "standard", "implicit"),
+            (dict(requestedSpeed="auto"), "unknown", "unknown"),
+            (dict(requestedSpeed="fast", responseSpeed="other"), "unknown", "unknown"),
+            (dict(requestedSpeed="fast", speed="fast", responseSpeed="standard"), "standard", "response"),
+            (dict(requestedSpeed="standard", responseSpeed="fast"), "fast", "response"),
+            (dict(requestedSpeed=["fast"], responseSpeed={}, speed=True), "unknown", "unknown"),
+        ]:
+            e = _event({**raw, **patch_data}, 2)
+            self.assertEqual((e.model, e.speed, e.speed_source), (ASTRA[1], speed, source))
+
+    def test_input_weighted_hit_ratio_missing_zero_failed_and_legacy(self):
+        small = event(11, read=516)
+        large = replace(event(12), incoming=1548, total=1553, outgoing=5)
+        events = [small, large, event(13, read=None), replace(event(14), failed=True),
+                  replace(event(15), total=None), event(16, "unknown"), event(17, "standard")]
+        standard, fast, old = rows(events)
+        self.assertEqual([standard.speed, fast.speed, old.speed], ["standard", "fast", "unknown"])
+        self.assertEqual((fast.tokens, fast.hit, fast.cache_missing), (2595, D(".25"), 1))
+        self.assertEqual((fast.successful, fast.failed, fast.missing), (3, 1, 1))
+        self.assertEqual(standard.hit, 0)
+        self.assertEqual(old.tokens, 521)
+        self.assertIsNone(fast.quota)
+        self.assertIsNone(fast.priced.unit_cost)
+
+    def test_same_speed_uses_observation_and_multiple_samples_without_debit(self):
+        events = [event(11), event(21), event(31, "standard")]
+        pts = [snap(10, 7), snap(20, 7), snap(30, 14), snap(40, 22)]
+        pts += [replace(q, seconds=18000) for q in pts]
+        pts += [replace(q, source="history") for q in pts]
+        standard, fast = rows(events, pts)
+        self.assertEqual((standard.quota, fast.quota), (8, 7))
+        self.assertEqual((fast.priced.tokens, standard.priced.tokens), (1042, 521))
+        self.assertEqual(fast.priced.paid, 7 * (D("670.57") / (WEEKS * 100)))
+        self.assertEqual(standard.priced.paid, 8 * (D("670.57") / (WEEKS * 100)))
+        self.assertEqual(fast.sources.total(), 2)
+        self.assertIn("同组周窗口", fast.notes)
+        self.assertNotIn("周额度按模型和速度分摊", fast.notes)
+
+    def test_weekly_rounding_accumulates_speeds_and_excludes_free_review_and_tail(self):
+        events = [event(11, "standard"), event(14, "unknown", model="codex-auto-review"),
+                  event(25), event(35)]
+        points = [snap(10, 7), snap(20, 7), snap(30, 22), snap(40, 22)]
+        report = build(events, points)
+        self.assertEqual(report.periods[0].tokens, 3 * 521)
+        self.assertEqual(len(report.events), 4)
+        standard, fast, review = speed_rows(report, {}, plan_settings())
+        self.assertAlmostEqual(standard.quota, D(5))
+        self.assertAlmostEqual(fast.quota, D(10))
+        self.assertEqual((fast.tokens, fast.priced.tokens), (1042, 521))
+        self.assertEqual((standard.tokens, standard.priced.tokens), (521, 521))
+        self.assertIn("等待周额度变化", fast.notes)
+        self.assertEqual((review.tokens, review.quota, review.priced.paid), (521, 0, 0))
+        self.assertIsNone(review.per_hundred)
+        self.assertFalse(replace(events[1], provider=WLB).free_review)
+
+    def test_trailing_weekly_debit_and_no_cross_reset_carry(self):
+        events = [event(15, "fast"), event(45, "standard")]
+        points = [snap(10, 15), snap(20, 15), snap(30, 24), snap(40, 0), snap(50, 0)]
+        standard, fast = rows(events, points)
+        self.assertEqual(fast.quota, 9)
+        self.assertIsNone(standard.quota)
+        self.assertIsNone(standard.priced.unit_cost)
+        self.assertIn("等待周额度变化", standard.notes)
+
+    def test_official_mixed_weight_conserves_debit_and_monthly_cost(self):
+        pts = [snap(10, 15), snap(20, 45)]
+        events = [event(12), event(15, "standard")]
+        slow, fast = rows(events, pts)
+        self.assertAlmostEqual(slow.quota, D(10))
+        self.assertAlmostEqual(fast.quota, D(20))
+        self.assertEqual(slow.quota + fast.quota, 30)
+        self.assertAlmostEqual(fast.priced.unit_cost, slow.priced.unit_cost * 2)
+        self.assertAlmostEqual(fast.per_hundred * 2, slow.per_hundred)
+        self.assertIn("周额度按模型和速度分摊", slow.notes)
+        discounted = rows(events, pts, {"share": 25, "pro_use": 50})
+        self.assertEqual(discounted[0].priced.paid * 2, slow.priced.paid)
+        mixed = rows([event(12, model=ASTRA[0]), event(15, "standard")], [snap(10, 0), snap(20, 35)])
+        self.assertAlmostEqual(mixed[0].quota, D(5))
+        self.assertAlmostEqual(mixed[1].quota, D(30))
+        self.assertEqual(sum(r.quota for r in mixed), 35)
+        sol = [event(12, model="gpt-6.1-sol"), event(14, "standard", model="gpt-6.1-sol")]
+        slow, fast = rows(sol, [snap(10, 0), snap(20, 35)])
+        self.assertEqual((slow.quota, fast.quota), (10, 25))
+
+    def test_plan_resets_small_samples_and_uncovered_events(self):
+        events = [event(10), event(15), event(22), event(25), event(35), event(41)]
+        pts = [snap(10, 0), snap(20, 10), snap(24, 90, plan=PLUS), snap(30, 100, plan=PLUS),
+               snap(31, 0, plan=PLUS), snap(40, 3, plan=PLUS)]
+        all_rows = {r.plan: r for r in rows(events, pts)}
+        self.assertEqual(set(all_rows), {PRO, PLUS, ""})
+        self.assertEqual(all_rows[PRO].quota, 10)
+        self.assertEqual(all_rows[PLUS].quota, 13)
+        self.assertEqual(all_rows[PLUS].tokens, 1042)
+        self.assertEqual(all_rows[PLUS].priced.tokens, 521)
+        self.assertAlmostEqual(all_rows[PLUS].priced.paid * 5, all_rows[PRO].priced.paid)
+        self.assertIsNone(all_rows[""].quota)
+        self.assertEqual(all_rows[""].tokens, 1563)
+        self.assertEqual(sum(r.sources.total() for r in all_rows.values()), len(events))
+
+    def test_unknown_speed_mixed_failures_and_missing_cannot_inherit_the_entire_debit(self):
+        pts = [snap(10, 0), snap(20, 15)]
+        for other in (event(12, "unknown"), replace(event(12), failed=True), event(12, "standard", read=None),
+                      event(12, "fast", model="no-rate"), replace(event(12), total=None)):
+            for row in rows([event(11), other], pts):
+                self.assertIsNone(row.quota)
+                self.assertIsNone(row.priced.unit_cost)
+        legacy, = rows([event(15, "unknown")], pts)
+        self.assertEqual((legacy.speed, legacy.quota), ("unknown", 15))
+        for points in [[replace(q, reset=None) for q in pts], [replace(q, source="history") for q in pts],
+                       [replace(q, seconds=18000) for q in pts]]:
+            self.assertIsNone(rows([event(15)], points)[0].quota)
+        short, = rows([event(15)], [snap(10, 0), snap(20, 4)])
+        self.assertEqual(short.quota, 4)
+        self.assertIsNone(short.priced.unit_cost)
+
+    def test_wlb_collected_once_and_attributed_to_original_speed(self):
+        events = [event(12, "fast", WLB), event(23, "standard", WLB, read=500)]
+        pts = [snap(10, 0, WLB), snap(20, .004328, WLB), snap(30, .0058272, WLB)]
+        pts += [replace(q, seconds=DAY) for q in pts]
+        standard, fast = rows(events, pts)
+        self.assertEqual((standard.quota, fast.quota), (D(".0006336"), D(".0051936")))
+        self.assertEqual(standard.priced.tokens, 521)
+        self.assertEqual(fast.priced.tokens, 521)
+        self.assertAlmostEqual(fast.priced.paid, fast.quota * D("73.15") / D("522.86"))
+        pending, = rows(events[:1], pts[:2])
+        self.assertIsNone(pending.priced.unit_cost)
+        self.assertIn("含待补扣", pending.notes)
+        self.assertEqual(pending.tokens, 521)
+
+    def test_mixed_third_party_speeds_reconcile_or_stay_unpriced(self):
+        events = [event(12, "fast", SUPER), event(15, "standard", SUPER)]
+        pts = [snap(10, 10, SUPER), snap(20, 9.9982688, SUPER)]
+        standard, fast = rows(events, pts)
+        for row in (standard, fast):
+            self.assertEqual(row.quota, D(".0008656"))
+            self.assertIn("已对账分摊", row.notes)
+            self.assertEqual(row.priced.paid, row.quota)
+        for row in rows(events, [pts[0], snap(20, 9.9974032, SUPER)]):
+            self.assertIsNone(row.quota)
+            self.assertIsNone(row.priced.unit_cost)
+            self.assertEqual(row.tokens, 521)
+            self.assertIn("区间未拆清", row.notes)
+        one, = rows([events[0], replace(events[1], speed="fast", read=500)], [pts[0], snap(20, 9.97, SUPER)])
+        self.assertEqual((one.quota, one.priced.paid, one.priced.tokens), (D(".03"), D(".03"), 1042))
+        self.assertIn("同组区间实扣", one.notes)
+
+    def test_partial_or_zero_usage_never_makes_the_other_turn_free(self):
+        good = event(14, "fast", SUPER)
+        pts = [snap(10, 4, SUPER), snap(20, 3.85, SUPER)]
+        for bad in (replace(good, at=12, incoming=0, outgoing=0, total=0), replace(good, at=12, total=None),
+                    replace(good, at=12, failed=True)):
+            r, = rows([bad, good], pts)
+            self.assertEqual((r.successful, r.tokens, r.priced.tokens), (1, 521, 0))
+            self.assertIsNone(r.quota)
+            self.assertIsNone(r.priced.unit_cost)
+            self.assertIn("区间未拆清", r.notes)
+
+    def test_third_party_real_price_does_not_assume_official_multiplier(self):
+        for provider in (SUPER, WLB):
+            events = [event(15, "standard", provider, "new-model"), event(25, "fast", provider, "new-model"),
+                      event(31, "fast", provider, "new-model")]
+            values = (10, 9.99, 9.96) if provider == SUPER else (0, .01, .04)
+            pts = [snap(t, v, provider) for t, v in zip((10, 20, 30), values)]
+            standard, fast = rows(events, pts)
+            self.assertEqual([r.quota for r in (standard, fast)], [D(".01"), D(".03")])
+            self.assertEqual(fast.tokens, 1042)
+            self.assertEqual(fast.priced.tokens, 521)
+            self.assertAlmostEqual(fast.priced.unit_cost, 3 * standard.priced.unit_cost)
+            self.assertIn("无快照覆盖", fast.notes)
+
+    def test_supergpt_currency_and_recharges(self):
+        pts = [snap(10, 10, SUPER), snap(20, 9.9, SUPER), snap(30, 20, SUPER), snap(40, 19.8, SUPER)]
+        pts += [replace(snap(50, 10, SUPER), unit="CNY"), replace(snap(60, 9.7, SUPER), unit="CNY")]
+        by_unit = {r.unit: r for r in rows([event(i, provider=SUPER) for i in (15, 25, 35, 55)], pts, {"super": 2})}
+        self.assertEqual(by_unit["USD"].priced.paid, D(".6"))
+        self.assertEqual(by_unit["CNY"].priced.paid, D(".3"))
+        self.assertIsNone(by_unit[""].quota)
+
+    def test_read_only_pipeline_collects_week_intervals(self):
+        base = 1800000000
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp,
+                MODEL_ROUTER_STATE_DIR=tmp, MIMO_TOKEN_MONITOR_DATA_DIR=tmp),
+              patch("usage_analysis.time.time", return_value=base + 60)):
+            log = Path(tmp) / "usage-events.jsonl"
+            raw = dict(provider=OFFICIAL, model=ASTRA[1], status=200, inputTokens=100, outputTokens=2, totalTokens=102)
+            data = [dict(raw, at=datetime.fromtimestamp(base + at, timezone.utc).isoformat(),
+                         requestedSpeed="fast", responseSpeed=speed) for at, speed in [(15, "standard"), (25, "fast")]]
+            log.write_text("".join(json.dumps(x) + "\n" for x in data), encoding="utf8")
+            save_samples([replace(snap(base + t, v), reset=base + DAY) for t, v in [(10, 0), (20, 7), (30, 15)]])
+            before = log.read_bytes()
+            report = analyze(7)
+            standard, fast = speed_rows(report, {}, plan_settings())
+            self.assertEqual((standard.quota, fast.quota), (7, 8))
+            self.assertEqual(standard.changed, 1)
+            self.assertEqual(len(report.billing_periods({}, True)), 1)
+            self.assertEqual(log.read_bytes(), before)
+
+    def test_dialog_filters_do_not_reassign_cost_and_reload_keeps_tab(self):
+        app = QApplication.instance() or QApplication([])
+        # cleanup 执行时仍要持有 QApplication，避免先释放所有 QWidget。
+        self.addCleanup(app.processEvents)
+        parent = QWidget()
+        parent.cfg = {}
+        parent.usage_warnings = lambda: []
+        dialog = UsageDialog(parent)
+        self.addCleanup(parent.close)
+        self.addCleanup(dialog.close)
+        panel = dialog.speed_panel
+        dialog.tabs.setCurrentWidget(panel)
+        pts = [snap(10, 0), snap(20, 30), snap(10, 10, SUPER), snap(20, 9.99, SUPER)]
+        events = [event(11), replace(event(15, "standard"), requested_speed="fast"), event(15, "fast", SUPER),
+                  event(11, "unknown", WLB, ASTRA[0])]
+        report = build(events, pts)
+        dialog._loaded(report)
+        self.assertEqual(dialog.official.item(0, dialog.official.columnCount() - 1).text(), "1 / 1 / 0")
+        self.assertEqual(dialog.third.item(0, dialog.third.columnCount() - 1).text(), "0 / 1 / 0")
+        self.assertEqual(dialog.detail.item(0, dialog.detail.columnCount() - 1).text(), "1 / 1 / 0")
+        self.assertEqual(panel.table.rowCount(), 4)
+        self.assertEqual(panel.table.item(0, 2).text(), "标准")
+        self.assertIn("与请求档位不同", panel.description.text())
+        self.assertEqual(panel.table.item(0, 5).text(), "≈周 10 个百分点")
+        self.assertTrue(panel.table.item(0, 6).text().startswith("≈"))
+        panel.model.setCurrentIndex(panel.model.findData(ASTRA[1]))
+        self.assertEqual(panel.table.rowCount(), 3)
+        panel.route.setCurrentIndex(panel.route.findData(OFFICIAL))
+        panel.speed.setCurrentIndex(panel.speed.findData("fast"))
+        self.assertEqual(panel.table.rowCount(), 1)
+        self.assertEqual(panel.table.item(0, 5).text(), "≈周 20 个百分点")
+        self.assertIn("分摊", panel.description.text())
+        before = panel.visible[0].priced.paid
+        with (patch("usage_dialog.PlanDialog.exec", return_value=QDialog.DialogCode.Accepted),
+              patch("usage_dialog.PlanDialog.values", return_value={"pro": 50}),
+              patch("usage_dialog.save_config", return_value=True)):
+            dialog.value_panel._edit()
+        self.assertEqual(panel.visible[0].priced.paid * 2, before)
+        dialog._loaded(build(events[:2], pts[:2]))
+        self.assertIs(dialog.tabs.currentWidget(), panel)
+        self.assertEqual(panel.table.rowCount(), 1)
+        self.assertEqual(panel.table.item(0, 2).text(), "快速")
+        dialog._loaded(None)
+        self.assertEqual(panel.table.rowCount(), 0)
+        self.assertFalse(panel.visible)
+        app.processEvents()

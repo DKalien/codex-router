@@ -38,7 +38,8 @@ Python 模块采用单目录扁平结构：
 - **config.py** — 配置管理。默认存储于本地外置 SQLite `D:\python\data\mimo-token-monitor\settings.db`，可由 `MIMO_TOKEN_MONITOR_DATA_DIR` 覆盖，不通过 Git 同步；首次运行会从旧的 `~/.mimo-widget/config.json` 迁移，外置库不可用时保留 JSON 回退。主要字段包括 MiMo 区域和今日估算基线、刷新与显示设置、WLB 配置、GPT Session Cookie 和当前显示模式；完整默认值以 `config.py::DEFAULT_CONFIG` 为准。
 - **usage_url.py** — WLB / SuperGPT 共用的 Base URL 安全校验与 `/v1/usage` 规范化：默认仅 HTTPS、禁止 URL 内嵌用户名/密码、查询参数与片段，校验失败的消息不回显输入原文；仅显式开启 `MIMO_TOKEN_MONITOR_ALLOW_HTTP_LOOPBACK` 时允许 loopback 主机的 `http://`（本地测试）。请求路径与设置界面共用此规则；旧配置中的非默认域名首次使用前必须由用户确认（记入 `approved_base_url_hosts`），确认前不发送共享 Key。
 - **api_client.py** — API 客户端。包含 MiMo、WLB 与 GPT 5 小时/周限额查询；MiMo 套餐额度和 WLB 用量使用独立 `requests.Session` 并设置 `trust_env=False`，默认直连且不读取系统代理环境变量；WLB 用量请求禁止跟随重定向（`allow_redirects=False`，3xx 返回脱敏的配置错误），Base URL 发送密钥前先经 `usage_url` 校验；WLB 从 `/v1/usage` 的 `rate_limits` 精确读取 `7d` 窗口并保留既有扁平字段，同时从同一响应附加 `daily` 的 `1d` 窗口（缺少 `1d` 只显示无数据，不影响 `7d` 成功），供总览和详情显示；当日、周窗口同时返回时，总览中的日剩余百分比以日、周两者剩余量的较小值计算，原始日/周 `limit` 字段保持不变；GPT 查询依次尝试本机 Codex 登录、ChatGPT Session Cookie 和本地会话记录，并对网络、429、5xx 瞬时失败重试一次；共享解析器按时长将单个 7 天 primary 窗口（`window_minutes=10080` 或 `limit_window_seconds=604800`）归入周窗口，缺失的 5 小时窗口保持无数据，网络失败后本地会话仍可兜底；每个窗口保留 `window_seconds` 供 UI 按实际时长标注，会员过期后的免费套餐只返回 30 天窗口或仅 `plan_type` 时仍视为实时成功，缺失的周窗口显示无数据且不回退历史。
-- **widget.py** — 全部 UI 代码。`FetchWorker(QThread)` 后台线程发请求，`SettingsDialog` 设置表单，`TokenWidget` 主悬浮窗（自定义 `paintEvent`、拖动+边缘吸附、跨屏跨窗口吸附、标题栏置顶按钮、右键菜单、定时刷新、数据解析、tooltip、系统托盘）。托盘通过后台线程显示 Codex Router 当前开关状态并提供启停和重启入口，以及重启悬浮窗入口。
+- **widget.py** — `TokenWidget` 悬浮窗、设置、托盘和后台刷新线程。托盘提供 Router 状态、启停和重启，以及重启悬浮窗入口。
+- **usage_dialog.py** — [Token 与额度分析](README.md#token-与额度分析)。`usage_history.py` 复用刷新结果保存快照，分析只读本地记录，不增加上游查询。
 - **router_control.py** — Codex Router 托盘操作边界。优先从安装清单读取源码目录，可由 `MIMO_TOKEN_MONITOR_ROUTER_ROOT` 覆盖；状态读取复用 Router 的 `status.mjs --json`，主代理 GPT/WLB/SuperGPT/自动切换调用 `gpt-route.mjs official|wlb|supergpt|auto`，其余操作只串行调用路由器现有脚本，并在首个失败处停止。
 - **claude_profiles.py** — Claude Code 配置模板与切换。首次使用从 `~/.claude/settings.json` 创建 `~/.claude/claude_profiles.json` 的 `API-Claude` 模板；托盘可切换模板，原子写回 settings.json 时只替换指定 `env` 参数，保留 hooks、权限和插件等其他内容。
 - **window_snap.py** — Win32 顶层窗口枚举、窗口标题筛选、Qt 逻辑坐标与 Win32 物理像素坐标转换，以及跨屏跨窗口边框吸附的纯几何计算。
@@ -51,7 +52,7 @@ Python 模块采用单目录扁平结构：
 
 ## 关键实现细节
 
-- UI 全部通过 `QPainter` 自定义绘制，不使用 QSS 样式表或 Qt Designer。
+- 悬浮窗画布通过 `QPainter` 自定义绘制，不使用 QSS 样式表或 Qt Designer。
 - 窗口使用 `FramelessWindowHint` + `Tool`，默认附加 `WindowStaysOnTopHint`；标题栏图钉按钮可切换置顶状态并保存到 `always_on_top`。通过 `mouseMoveEvent` 实现拖动，拖动时有屏幕边缘吸附逻辑。拖动时设置 `WA_NoSystemBackground` 防止 Windows DWM 残留阴影导致闪烁。
 - 跨窗口吸附在主屏和副屏均识别原生标题为 `ETF Tracker` 或 `MiMo Token Monitor` 的可见、非最小化窗口，阈值为 15 个 Qt 逻辑像素。`GetWindowRect()` 返回物理像素；拖动时必须按当前 `QScreen.geometry()` 原点和 `devicePixelRatio` 转换后再计算，并将最终坐标转换回 Qt 逻辑坐标。
 - MiMo 使用进程环境变量 `MIMO_API_KEY` 中的个人 Token Plan 专属 Key。额度请求只发往选定区域（cn、sgp 或 ams）的官方套餐主机，拒绝重定向。解析官方 `plan_code`、积分、UTC 账期和可选布尔值 `auto_renew`。总览、详情与提醒优先依据当前账期结束时间 `period.end_at` 换算后的本地日期计算剩余天数，查询失败时即使缓存了积分也改用手填日期。查询失败或自动续费字段缺失、无效时显示「未知」。保留手填日期供备用和 HUD 快照使用。

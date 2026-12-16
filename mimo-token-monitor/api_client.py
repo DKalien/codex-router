@@ -161,9 +161,24 @@ def parse_third_party_usage(data, window: str = "7d") -> dict:
         "total_percent": 100,
         "unit": "%",
         "has_rate_limit": True,
-        "reset_at": entry.get("reset_at"),
+        "reset_at": entry.get("reset_at") or entry.get("resets_at"),
         "reset_after_seconds": reset_after,
     }
+    # 原界面的缺省值仅供显示，不将缺失、非法的用量作为对账零点。
+    raw_used = entry.get("used")
+    if raw_used is None and remaining_raw is not None and not isinstance(remaining_raw, bool):
+        try:
+            raw_used = limit_val - float(remaining_raw)
+            parsed["measured_used"] = raw_used
+        except (ValueError, TypeError, OverflowError):
+            pass
+    try:
+        if ((not is_valid and ("isValid" in data or "status" in data or "status" in source))
+                or isinstance(raw_used, bool) or isinstance(entry.get("limit"), bool)
+                or not _math.isfinite(float(raw_used))):
+            parsed["invalid_measurement"] = True
+    except (ValueError, TypeError, OverflowError):
+        parsed["invalid_measurement"] = True
     if window == "7d":
         # Keep the established weekly fields flat while exposing the daily
         # window from the same response.  A missing 1d entry is valid data.
@@ -330,8 +345,10 @@ def _parse_gpt_window(candidate):
         return None
     if not _math.isfinite(used_pct):
         return None
+    invalid = isinstance(raw_pct, bool) or not 0 <= used_pct <= 100
     used_pct = max(0.0, min(100.0, used_pct))
     return {
+        **({"invalid_measurement": True} if invalid else {}),
         "used_percent": round(used_pct, 2),
         "remaining_percent": round(100.0 - used_pct, 2),
         "reset_at": candidate.get("resets_at") or candidate.get("reset_at"),

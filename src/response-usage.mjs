@@ -94,10 +94,27 @@ export function normalizeTokenUsage(value) {
       ? (inputTokens || 0) + (outputTokens || 0)
       : undefined);
   if (totalTokens === undefined) return undefined;
+  // 明细是输入或输出的子集。保留显式的 0，缺失和非法值不能当成免费。
+  const input = value.input_tokens_details ?? value.prompt_tokens_details;
+  const output = value.output_tokens_details ?? value.completion_tokens_details;
+  const details = {};
+  for (const [key, count, limit] of [
+    ["cachedInputTokens", input?.cached_tokens, inputTokens],
+    ["cacheWriteInputTokens", input?.cache_write_tokens, inputTokens],
+    ["reasoningOutputTokens", output?.reasoning_tokens, outputTokens],
+  ]) {
+    if (Number.isSafeInteger(count) && count >= 0 && count <= limit) details[key] = count;
+  }
+  if (details.cachedInputTokens + details.cacheWriteInputTokens > inputTokens) {
+    delete details.cachedInputTokens;
+    delete details.cacheWriteInputTokens;
+  }
   return {
     inputTokens: inputTokens || 0,
     outputTokens: outputTokens || 0,
     totalTokens,
+    ...details,
+    ...(inputTokens === undefined || outputTokens === undefined ? { partialUsage: true } : {}),
   };
 }
 
@@ -108,6 +125,25 @@ export function tokenUsageFromPayload(payload) {
     if (usage) return usage;
   }
   return undefined;
+}
+
+// 只保留速度枚举。服务端可能将 priority 降为 default，不能用耗时猜测。
+export function serviceSpeed(tier) {
+  if (tier == null) return undefined;
+  if (typeof tier !== "string" || tier.length > 32) return "unknown";
+  switch (tier.trim().toLowerCase()) {
+    case "priority": case "fast": return "fast";
+    case "default": case "standard": return "standard";
+    case "flex": case "scale": case "ultrafast": return "other";
+    case "auto": return "auto";
+    default: return "unknown";
+  }
+}
+
+export function responseSpeedFromPayload(payload, previous) {
+  const speed = serviceSpeed(payload?.response?.service_tier ?? payload?.service_tier);
+  // SSE 可以先给档位、再给用量。空值或 auto 不覆盖已明确回报的档位。
+  return !speed || (speed === "auto" && previous) ? previous : speed;
 }
 
 // Estimates the prompt tokens in a request the router has already serialized.
@@ -179,6 +215,7 @@ export class ResponseUsageTransform extends Transform {
   #buffer = "";
   #capturedBytes = 0;
   #usage;
+  #responseSpeed;
   #estimate;
   #substituted;
   #completedResponseObserved = false;
@@ -302,6 +339,10 @@ export class ResponseUsageTransform extends Transform {
     return this.#usage;
   }
 
+  responseSpeed() {
+    return this.#responseSpeed;
+  }
+
   // The estimate written into the response, or undefined when the upstream
   // reported its own prompt count. Never folded into `tokenUsage()`: what the
   // provider said and what the router substituted stay separate all the way
@@ -340,6 +381,7 @@ export class ResponseUsageTransform extends Transform {
 
   #observe(payload) {
     if (payload?.type === "response.completed") this.#completedResponseObserved = true;
+    this.#responseSpeed = responseSpeedFromPayload(payload, this.#responseSpeed);
     const usage = tokenUsageFromPayload(payload);
     if (usage) this.#usage = usage;
   }

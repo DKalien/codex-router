@@ -5,6 +5,7 @@ import test from "node:test";
 import {
   estimateInputTokens,
   ResponseUsageTransform,
+  serviceSpeed,
   substituteZeroInputUsage,
 } from "../src/response-usage.mjs";
 
@@ -173,4 +174,65 @@ test("CR completed events are observed immediately while the stream remains open
   assert.equal(transform.completedResponseObserved(), true);
   assert.equal(transform.tokenUsage()?.inputTokens, 2);
   transform.destroy();
+});
+
+test("缓存读写及推理只记明细，JSON 和分块 SSE 透传且不重复计数", async () => {
+  const usage = {
+    input_tokens: 12, output_tokens: 4, total_tokens: 16,
+    input_tokens_details: { cached_tokens: 8, cache_write_tokens: 0 },
+    output_tokens_details: { reasoning_tokens: 3 },
+  };
+  for (const sse of [true, false]) {
+    const body = Buffer.from(sse
+      ? 'data: ' + JSON.stringify({ type: "response.completed", response: { usage } }) + '\n\n'
+      : JSON.stringify({ usage }));
+    const transform = new ResponseUsageTransform(sse ? "text/event-stream" : "application/json");
+    assert.deepEqual(await collect(transform, [body.subarray(0, 12), body.subarray(12)]), body);
+    assert.deepEqual(transform.tokenUsage(), {
+      inputTokens: 12, outputTokens: 4, totalTokens: 16,
+      cachedInputTokens: 8, cacheWriteInputTokens: 0, reasoningOutputTokens: 3,
+    });
+  }
+});
+
+test("速度按明确回报取值，JSON、无头分块 SSE 及零输入修复互不干扰", async () => {
+  for (const [raw, expected] of [["priority", "fast"], [" FAST ", "fast"], ["standard", "standard"],
+    ["default", "standard"], ["auto", "auto"], ["ultrafast", "other"], ["scale", "other"], ["flex", "other"],
+    [null, undefined], ["private-tier-value", "unknown"], [["fast"], "unknown"]]) {
+    assert.equal(serviceSpeed(raw), expected);
+  }
+  const data = { usage: { input_tokens: 7, output_tokens: 1 }, service_tier: "default" };
+  for (const [type, bytes, speed] of [
+    ["application/json", JSON.stringify(data), "standard"],
+    ["", 'data: {"type":"response.created","response":{"service_tier":"priority"}}\n\n' +
+      'data: {"type":"response.completed","response":' + JSON.stringify(data) + '}\n\n', "standard"],
+    ["text/event-stream", 'data: {"response":{"service_tier":"fast"}}\r\r' +
+      'data: {"response":{"service_tier":"auto","usage":{"input_tokens":7,"output_tokens":1}}}\r\r', "fast"],
+    ["application/json", JSON.stringify({ usage: data.usage, metadata: { service_tier: "fast" } }), undefined],
+  ]) {
+    const t = new ResponseUsageTransform(type);
+    const body = Buffer.from(bytes);
+    assert.deepEqual(await collect(t, [body.subarray(0, 1), body.subarray(1)]), body);
+    assert.equal(t.tokenUsage().totalTokens, 8);
+    assert.equal(t.responseSpeed(), speed);
+  }
+  const t = new ResponseUsageTransform("application/json", { estimatedInputTokens: 2000 });
+  const result = await collect(t, [Buffer.from('{"service_tier":"priority","usage":{"input_tokens":0}}')]);
+  assert.equal(JSON.parse(result).usage.input_tokens, 2000);
+  assert.equal(t.tokenUsage().inputTokens, 0);
+  assert.equal(t.responseSpeed(), "fast");
+});
+
+test("缺失、冲突和无效明细不转换成零", async () => {
+  const { normalizeTokenUsage } = await import("../src/response-usage.mjs");
+  for (const input of [{ cached_tokens: 9, cache_write_tokens: 2 },
+    { cached_tokens: -1, cache_write_tokens: null }, { cached_tokens: true }, {}]) {
+    assert.deepEqual(normalizeTokenUsage({
+      input_tokens: 10, output_tokens: 1, input_tokens_details: input,
+      output_tokens_details: { reasoning_tokens: 2 },
+    }), { inputTokens: 10, outputTokens: 1, totalTokens: 11 });
+  }
+  assert.equal(normalizeTokenUsage({ total_tokens: 2 }).partialUsage, true);
+  assert.equal(normalizeTokenUsage({ prompt_tokens: 3, completion_tokens: 1,
+    prompt_tokens_details: { cached_tokens: 0 } }).cachedInputTokens, 0);
 });

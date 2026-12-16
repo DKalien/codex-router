@@ -19,5 +19,12 @@ apps/desktop/src-tauri/icons/icon.icns
 .env.*
 !.env.example
 
+# 本地统计与设置目录可由环境变量重定向到仓库内。
+usage-events.jsonl
+usage-history.db
+usage-history.db-*
+settings.db
+settings.db-*
+
 mimo-token-monitor/.ruff_cache/
 mimo-token-monitor/.pytest_cache/

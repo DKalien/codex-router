@@ -1,5 +1,6 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 import { STATE_DIR } from "./paths.mjs";
 import { canonicalProviderId } from "./provider-selection.mjs";
@@ -25,6 +26,49 @@ function safeRetryCount(value) {
   return count ? count : undefined;
 }
 
+// 仅按本进程见过的线路、模型和会话判断首次加载。日志只写阶段，不写会话键或摘要。
+const seenContexts = new Map();
+const stageNames = new Set(["load", "reuse", "miss"]);
+const speeds = new Set(["fast", "standard", "auto", "other", "unknown"]);
+
+function speedDetails({ requestedSpeed, responseSpeed }) {
+  if (requestedSpeed === undefined && responseSpeed === undefined) return {};
+  const request = speeds.has(requestedSpeed) || requestedSpeed === "implicit" ? requestedSpeed : "unknown";
+  const response = speeds.has(responseSpeed) ? responseSpeed : undefined;
+  // Codex 在默认速度下可省略档位。把这类推断与显式 default 和服务端回报分开。
+  const confirmed = response !== undefined && response !== "auto";
+  const selected = confirmed ? response : request === "implicit" ? "standard" : request;
+  const speed = selected === "fast" || selected === "standard" ? selected : "unknown";
+  return {
+    requestedSpeed: request,
+    ...(response ? { responseSpeed: response } : {}),
+    speed,
+    speedSource: speed === "unknown" ? "unknown"
+      : confirmed ? "response" : request === "implicit" ? "implicit" : "request",
+  };
+}
+
+function cacheStage(provider, model, context, cached) {
+  if (typeof context !== "string" || !context.trim() || context.length > 512) return undefined;
+  const key = createHash("sha256").update(JSON.stringify([provider, model, context])).digest("hex");
+  const known = seenContexts.delete(key);
+  seenContexts.set(key, true);
+  if (seenContexts.size > 4096) seenContexts.delete(seenContexts.keys().next().value);
+  if (!Number.isSafeInteger(cached) || cached < 0) return undefined;
+  return cached > 0 ? "reuse" : known ? "miss" : "load";
+}
+
+function usageDetails(event) {
+  const details = speedDetails(event);
+  for (const key of ["cachedInputTokens", "cacheWriteInputTokens", "reasoningOutputTokens"]) {
+    const value = event[key];
+    if (Number.isSafeInteger(value) && value >= 0) details[key] = value;
+  }
+  if (stageNames.has(event.cacheStage)) details.cacheStage = event.cacheStage;
+  if (event.partialUsage === true) details.partialUsage = true;
+  return details;
+}
+
 export function recordUsageEvent({
   model,
   provider,
@@ -41,8 +85,14 @@ export function recordUsageEvent({
   // signal that it has not.
   estimatedInputTokens,
   streamAborted,
+  contextKey,
   at = Date.now(),
+  ...details
 }) {
+  const cacheStageName = status === 200 && !streamAborted && !estimatedInputTokens &&
+    !details.partialUsage && Number.isSafeInteger(inputTokens) && inputTokens > 0
+    ? cacheStage(provider, model, contextKey, details.cachedInputTokens)
+    : undefined;
   const event = {
     meteringVersion: 1,
     at: new Date(at).toISOString(),
@@ -50,6 +100,7 @@ export function recordUsageEvent({
     provider: safeText(provider, "unknown"),
     status: Number.isInteger(status) ? status : 0,
     durationMs: Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0,
+    ...usageDetails({ ...details, cacheStage: cacheStageName }),
     ...(streamAborted === true ? { streamAborted: true } : {}),
     ...(safeRetryCount(retries) !== undefined ? { retries: safeRetryCount(retries) } : {}),
     ...(safeTokenCount(inputTokens) !== undefined
@@ -115,6 +166,7 @@ export function recentUsageEvents({ sinceMs = 24 * 60 * 60 * 1000, limit = 1_000
           // series per subscription.
           provider: canonicalProviderId(safeText(event.provider, "unknown")),
           status: Number.isInteger(event.status) ? event.status : 0,
+          ...usageDetails(event),
           durationMs: Number.isFinite(event.durationMs)
             ? Math.max(0, Math.round(event.durationMs))
             : 0,

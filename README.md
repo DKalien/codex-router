@@ -205,6 +205,16 @@ python -m pip install -r mimo-token-monitor\requirements.txt
 WLB / SuperGPT 使用 Router 的受保护供应商存储。完整说明见 [监控器 README](mimo-token-monitor/README.md)。
 旧独立仓库 [DKalien/-u5t-f0r-funny-v1BecOdin9](https://github.com/DKalien/-u5t-f0r-funny-v1BecOdin9) 保留最终源码和开发历史备份；后续开发仅在本仓库进行。
 
+在悬浮窗或托盘右键选择「Token 与额度分析…」，可以看分线路、分模型的 Token 统计、
+第三方扣减对账和官方各窗口剩余额度。「模型性价比」按模型比较 WLB、SuperGPT、官方 Pro 和 Plus，
+区分首次加载、缓存复用及后续未命中，提供独立的长上下文实测基准和可编辑套餐价格。
+「速度对比」按实际线路、模型、标准或快速分列 Token、缓存命中率、可归属扣减、每百万成本和百元可用量。
+上游回报的档位优先，只有请求依据或按默认速度推断时会标注。旧日志单列「未知」。
+官方费用按周额度折算，第三方使用对账后的净扣减。计价覆盖率显示有多少 Token 能用于比较。
+切到「总览」后，现有刷新会同时采集三条线路的额度。
+首次升级需分别重启 Router 和悬浮窗才能收集新明细与快照。旧日志仍可读。
+价格设置、历史匹配和估算限制见[统计分析说明](mimo-token-monitor/README.md#token-与额度分析)。
+
 ## 从旧版 Pi 路由恢复直连
 
 Pi 接入已退役。新安装直接在 Pi 中选择供应商。曾通过 Router 使用 Pi 的用户可在原 Router checkout 运行以下命令：

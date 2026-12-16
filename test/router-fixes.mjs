@@ -1415,6 +1415,67 @@ function cancelNativeTurnAfterMarker(port, body, marker) {
   });
 }
 
+test("速度计量：三条线路各自记录实际档位、请求推断和压缩摘要，透传不写入私有值", async () => {
+  const inputs = [];
+  let reply;
+  const upstream = http.createServer(async (req, res) => {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const raw = Buffer.concat(parts);
+    const body = JSON.parse(req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(raw) : raw);
+    inputs.push(body.service_tier);
+    res.writeHead(200);
+    res.write(reply.slice(0, 2));
+    res.end(reply.slice(2));
+  });
+  const port = await listen(upstream);
+  const url = `http://127.0.0.1:${port}`;
+  const router = await startRouter({
+    CODEX_NATIVE_BASE_URL: url, WLB_BASE_URL: url, SUPERGPT_BASE_URL: url,
+    WLB_API_KEY: "test-wlb-key", SUPERGPT_API_KEY: "test-supergpt-key",
+  });
+  try {
+    const state = path.join(router.stateDir, "gpt-route.json");
+    for (const route of ["official", "wlb", "supergpt"]) {
+      writeFileSync(state, JSON.stringify({ version: 1, route }));
+      for (const [kind, request, actual, expected, source] of [
+        ["json", "priority", "default", "standard", "response"],
+        ["sse", "default", "fast", "fast", "response"],
+        ["json", undefined, undefined, "standard", "implicit"],
+        ["json", "auto", undefined, "unknown", "unknown"],
+        ["sse", "private-probe", "secret-return-value", "unknown", "unknown"],
+        ["compact", "fast", undefined, "fast", "request"],
+        ["v2", "priority", "default", "standard", "response"],
+      ]) {
+        const payload = {
+          service_tier: actual, usage: { input_tokens: 15, output_tokens: 3, input_tokens_details: { cached_tokens: 9 } },
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "summary" }] }],
+        };
+        const sse = ["sse", "v2"].includes(kind);
+        reply = sse ? 'data: ' + JSON.stringify({ type: "response.completed", response: payload }) + '\n\n' : JSON.stringify(payload);
+        const result = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/responses${kind === "compact" ? "/compact" : ""}`, {
+          method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer test-official-key" },
+          body: JSON.stringify({ model: "gpt-6.3-astra", service_tier: request, stream: sse,
+            input: kind === "v2" ? [{ type: "compaction_trigger" }] : [] }),
+        });
+        const content = await result.text();
+        assert.equal(result.status, 200, content);
+        if (route === "official" || ["json", "sse"].includes(kind)) assert.equal(content, reply);
+        assert.equal(inputs.at(-1), request);
+        await waitUntil(() => usageEvents(router.stateDir).length >= inputs.length, "缺少用量");
+        const events = usageEvents(router.stateDir);
+        assert.equal(events.length, inputs.length);
+        const event = events.at(-1);
+        assert.deepEqual([event.provider, event.speed, event.speedSource, event.totalTokens, event.cachedInputTokens],
+          [route === "official" ? "openai" : route + "-relay", expected, source, 18, 9], route + "/" + kind);
+        if (request === "priority") assert.equal(event.requestedSpeed, "fast");
+        if (actual === "default") assert.equal(event.responseSpeed, "standard");
+        assert.doesNotMatch(JSON.stringify(event), /private-probe|secret-return-value|summary/);
+      }
+    }
+  } finally { await router.close(); await close(upstream); }
+});
+
 test("native 在 response.completed 后断开仍按上游状态和用量成功计量", async () => {
   const native = http.createServer((_request, response) => {
     response.writeHead(200);
@@ -1423,7 +1484,8 @@ test("native 在 response.completed 后断开仍按上游状态和用量成功�
         "event: response.completed",
         `data: ${JSON.stringify({
           type: "response.completed",
-          response: { usage: { input_tokens: 40, output_tokens: 4, total_tokens: 44 } },
+          response: { service_tier: "priority", usage: { input_tokens: 40, output_tokens: 4, total_tokens: 44,
+            input_tokens_details: { cached_tokens: 0 } } },
         })}`,
         "",
         "",
@@ -1439,7 +1501,7 @@ test("native 在 response.completed 后断开仍按上游状态和用量成功�
   try {
     await cancelNativeTurnAfterMarker(
       router.routerPort,
-      { model: "gpt-5.6-sol", input: "complete", stream: true },
+      { model: "gpt-5.6-sol", input: "complete", stream: true, prompt_cache_key: "unit-test-context" },
       '"type":"response.completed"',
     );
     await waitUntil(() => usageEvents(router.stateDir).length > 0, "未记录 native 用量");
@@ -1448,6 +1510,10 @@ test("native 在 response.completed 后断开仍按上游状态和用量成功�
     assert.equal(event.status, 200);
     assert.equal(event.inputTokens, 40);
     assert.equal(event.outputTokens, 4);
+    assert.equal(event.cacheStage, "load");
+    assert.equal(event.speed, "fast");
+    assert.equal(event.speedSource, "response");
+    assert.ok(!JSON.stringify(event).includes("unit-test-context"));
   } finally {
     await router.close();
     await close(native);
@@ -1470,11 +1536,12 @@ test("native 在 response.completed 前断开仍计量为 0", async () => {
   try {
     await cancelNativeTurnAfterMarker(
       router.routerPort,
-      { model: "gpt-5.6-sol", input: "cancel", stream: true },
+      { model: "gpt-5.6-sol", input: "cancel", stream: true, service_tier: "priority" },
       "partial",
     );
     await waitUntil(() => usageEvents(router.stateDir).length > 0, "未记录 native 用量");
     assert.equal(usageEvents(router.stateDir).at(-1).status, 0);
+    assert.equal(usageEvents(router.stateDir).at(-1).speed, "fast");
   } finally {
     await router.close();
     await close(native);
@@ -2521,7 +2588,7 @@ test("auto 主代理按额度阈值恢复优先级，普通和两种压缩完整
       return;
     }
     response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "摘要" }] }], usage: { input_tokens: 3, output_tokens: 2 } }));
+    response.end(JSON.stringify({ service_tier: "default", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "摘要" }] }], usage: { input_tokens: 3, output_tokens: 2 } }));
   });
   const servers = [upstream("wlb"), upstream("official"), upstream("supergpt")];
   const ports = await Promise.all(servers.map(listen));
@@ -2532,7 +2599,7 @@ test("auto 主代理按额度阈值恢复优先级，普通和两种压缩完整
   const send = async (mode = "normal", extraHeaders = {}, model = "gpt-auto-test") => {
     const result = await fetch(`http://127.0.0.1:${router.routerPort}/_codex-router/${callerKey}/responses${mode === "compact" ? "/compact" : ""}`, {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer auto-official", "chatgpt-account-id": "auto-account", ...extraHeaders },
-      body: JSON.stringify({ model, stream: false, client_metadata: { retained: true }, previous_response_id: "foreign-provider-response", tools: [{ type: "function", name: "original", parameters: {} }], input: [{ role: "user", content: "原始上下文" }, { type: "message", role: "assistant", content: [{ type: "output_text", text: "历史输出" }] }, ...(mode === "v2" ? [{ type: "compaction_trigger" }] : [])] }),
+      body: JSON.stringify({ model, service_tier: "priority", stream: false, client_metadata: { retained: true }, previous_response_id: "foreign-provider-response", tools: [{ type: "function", name: "original", parameters: {} }], input: [{ role: "user", content: "原始上下文" }, { type: "message", role: "assistant", content: [{ type: "output_text", text: "历史输出" }] }, ...(mode === "v2" ? [{ type: "compaction_trigger" }] : [])] }),
     });
     return { status: result.status, headers: result.headers, body: await result.text() };
   };
@@ -2558,9 +2625,18 @@ test("auto 主代理按额度阈值恢复优先级，普通和两种压缩完整
     reject = new Set(["wlb", "official"]);
     for (const mode of ["normal", "compact", "v2"]) {
       const before = seen.length;
+      await waitUntil(() => usageEvents(router.stateDir).length === before, "初始用量尚未落盘");
       assert.equal((await send(mode)).status, 200, mode);
       const attempts = seen.slice(before);
       assert.deepEqual(attempts.map((item) => item.provider), ["wlb", "official", "supergpt"], mode);
+      assert.ok(attempts.every(item => item.body.service_tier === "priority"));
+      await waitUntil(() => usageEvents(router.stateDir).length >= before + 3, "降级用量尚未落盘");
+      assert.deepEqual(usageEvents(router.stateDir).slice(before).map(e =>
+        [e.provider, e.status, e.requestedSpeed, e.speed, e.speedSource]), [
+        ["wlb-relay", 403, "fast", "fast", "request"],
+        ["openai", 429, "fast", "fast", "request"],
+        ["supergpt-relay", 200, "fast", "standard", "response"],
+      ], mode);
       assert.deepEqual(attempts[1].body.client_metadata, { retained: true });
       assert.equal(attempts[0].body.previous_response_id, undefined);
       assert.equal(attempts[1].body.previous_response_id, undefined);

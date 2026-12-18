@@ -453,7 +453,7 @@ class SpeedPanel(QWidget):
         self.table = _table(["模型", "线路", "速度分组", "总 Token", "命中率", "归属扣减", "¥/百万",
                              "上游回报（笔）", "计费推断", "百元可用（万）", "计价覆盖", "成本依据",
                              "输入", "缓存读取", "输出", "计价 Token", "折合（元）", "有效 / 总笔数",
-                             "异常 / 缺用量", "分组依据"])
+                             "异常 / 缺用量", "分组依据", "基础倍率", "补扣后倍率", "归属补扣"])
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self._describe)
         layout.addWidget(self.table)
@@ -524,7 +524,7 @@ class SpeedPanel(QWidget):
                          f"{r.incoming:,}" if r.successful else "—", read, f"{r.outgoing:,}" if r.successful else "—",
                          f"{r.priced.tokens:,}" if r.priced.tokens else "—",
                          _num(r.priced.paid) if r.priced.tokens else "—", valid_count,
-                         f"{r.failed} / {r.missing}", self._sources(r)])
+                         f"{r.failed} / {r.missing}", self._sources(r), *_charge_cells(r.charges if r.unit != "CNY" else None)])
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
         _put(self.table, rows)
@@ -577,6 +577,12 @@ def _range_text(bounds, suffix=""):
     return "～".join(dict.fromkeys(f"{x:,.2f}{suffix}" for x in bounds))
 
 
+def _charge_cells(charges):
+    if not charges or not charges.ratios():
+        return ["—"] * 3
+    return [_range_text(charges.ratios(True), "×"), _range_text(charges.ratios(), "×"), _num(charges.extra)]
+
+
 class ComparisonPanel(QWidget):
     def __init__(self, dialog):
         super().__init__(dialog)
@@ -590,7 +596,7 @@ class ComparisonPanel(QWidget):
         bar.addWidget(edit)
         layout.addLayout(bar)
         self.table = _table(["速度", "排名", "线路", "成本（元）", "设定利用率", "盈亏平衡利用率",
-                             "满额月等值 USD", "计算依据"])
+                             "基础倍率", "补扣后倍率", "归属补扣", "满额月等值 USD", "计算依据"])
         layout.addWidget(self.table)
         self.note = QLabel()
         self.note.setWordWrap(True)
@@ -615,7 +621,7 @@ class ComparisonPanel(QWidget):
                 balance += "（满额仍贵）"
             data.append([SPEED_LABELS.get(row.speed, "未知"), row.rank or "—", LABEL[row.provider],
                          _range_text(row.price), f"{row.use:g}%" if row.use is not None else "—",
-                         balance, _range_text(row.monthly), row.basis])
+                         balance, *_charge_cells(row.charges), _range_text(row.monthly), row.basis])
         _put(self.table, data)
         self.note.setText(f"Pro 每月 ${plan['pro']:g}，Plus 每月 ${plan['plus']:g}，汇率 {plan['usd']:g}，"
                           f"Codex 分摊 {plan['share']:g}%。周归属显示可归属扣减 / 总扣减。"
@@ -635,7 +641,7 @@ class UsageDialog(QDialog):
             self.range.addItem(name, days)
         self.range.setCurrentIndex(1)
         self.history = QCheckBox("补查本地会话")
-        self.history.setToolTip("只读本地会话的模型、计量、额度和速度设置，尝试补齐旧官方请求的速度。耗时较长，不写回日志。")
+        self.history.setToolTip("只读本地会话，补查官方、WLB 和 SuperGPT 的历史请求速度与用量明细。耗时较长，不写回日志。")
         self.refresh = QPushButton("重新分析")
         self.refresh.clicked.connect(self.reload)
         self.individual = QCheckBox("第三方逐次采样")
@@ -725,7 +731,7 @@ class UsageDialog(QDialog):
             f"单价按周额度折算，同组需满 {MIN_PERCENT} 个百分点。第三方优先按上游回报分组，沿用对账净扣减。"
             "≈ 表示折算或分摊。星号表示命中率仅含读取明细已知的输入。",
             "盈亏平衡以同组 SuperGPT 为基准，按满额成本计算。第三方缺少同速实扣时按默认倍率试算，速度未知的实扣单列，不参与排名。"
-            "区间反映缓存明细缺失带来的不确定性。",
+            "勾选补查本地会话可恢复历史请求速度。基础倍率为即时净扣减除以标准 API 等值，补扣后倍率含已匹配的延迟扣款。",
         ][self.tabs.currentIndex()])
 
     def reload(self):

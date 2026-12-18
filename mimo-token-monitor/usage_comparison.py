@@ -4,9 +4,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal as D
 
-from usage_analysis import DEFAULT_MULTIPLIERS, cost, rate_key, reference_rate
+from usage_analysis import DEFAULT_MULTIPLIERS
 from usage_history import DAY, OFFICIAL, SUPER, WLB
-from usage_speed import weighted_api
+from usage_speed import ChargeTotals, weighted_api
 from usage_value import PLANS, PLUS, PRO, WEEKS, conversion, third_charges
 
 
@@ -20,6 +20,7 @@ class Comparison:
     monthly: tuple | None = None
     balance: tuple | None = None
     rank: int | None = None
+    charges: ChargeTotals | None = None
 
 
 def _windows(report):
@@ -62,21 +63,27 @@ def _plan(plan, speed, windows, cfg):
 
 
 def _actual(report, rates, cfg):
-    groups = defaultdict(list)
-    for e, unit, charge, _ in third_charges(report, rates, lambda e: e.speed):
+    groups = defaultdict(ChargeTotals)
+    amounts = defaultdict(D)
+    currencies = defaultdict(set)
+    supplements = {}
+    for e, unit, charge, _ in third_charges(report, rates, lambda e: e.speed, supplements=supplements):
         factor = conversion(e.provider, unit, cfg)
-        prices = reference_rate(rate_key(e, "USD"))
-        if charge is None or factor is None or not prices or e.failed or not e.total:
+        if charge is None or factor is None:
             continue
-        # 同组实扣可能全部记在首笔，其余零金额请求仍贡献 API 等值。
-        groups[e.provider, e.speed].append((charge * factor, *cost(e, prices)))
+        key = e.provider, e.speed
+        if groups[key].add(e, charge, supplements.get(id(e), D(0))):
+            amounts[key] += charge * factor
+            currencies[key].add(unit)
     result = {}
-    for (provider, speed), items in groups.items():
-        paid, low, high = map(sum, zip(*items))
-        if paid > 0 and low > 0:
+    for key, totals in groups.items():
+        if totals.ratios():
+            provider, speed = key
             use = cfg["wlb_use"] if provider == WLB else None
-            result[provider, speed] = Comparison(provider, speed, (paid * 100 / high, paid * 100 / low),
-                                                 f"净实扣 · {len(items)} 笔", use)
+            price = tuple(amounts[key] * 100 / x for x in (totals.high, totals.low))
+            comparable = currencies[key] in ({"USD"}, {"额度"})
+            result[key] = Comparison(provider, speed, price, f"净实扣 · {totals.count} 笔", use,
+                                     charges=totals if comparable else None)
     return result
 
 

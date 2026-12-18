@@ -35,6 +35,33 @@ def official_billing(model, speed, plan):
 
 
 @dataclass
+class ChargeTotals:
+    paid: D = D(0)
+    extra: D = D(0)
+    low: D = D(0)
+    high: D = D(0)
+    count: int = 0
+
+    def add(self, event, charge, extra):
+        prices = reference_rate(rate_key(event, "USD"))
+        if prices and event.total and not event.failed:
+            low, high = cost(event, prices)
+            self.low += low
+            self.high += high
+            self.paid += charge
+            self.extra += extra
+            self.count += 1
+            return True
+        return False
+
+    def ratios(self, base=False):
+        if self.low <= 0 or self.paid <= 0:
+            return None
+        amount = self.paid - self.extra if base else self.paid
+        return amount / self.high, amount / self.low
+
+
+@dataclass
 class SpeedRow:
     provider: str
     model: str
@@ -54,6 +81,7 @@ class SpeedRow:
     cache_missing: int = 0
     quota: D | None = None
     priced: Bucket = field(default_factory=Bucket)
+    charges: ChargeTotals = field(default_factory=ChargeTotals)
     notes: set = field(default_factory=set)
 
     @property
@@ -271,13 +299,15 @@ def speed_rows(report, rates, cfg):
         return groups[key]
 
     _official(report, cfg, get)
-    for e, unit, charge, reason in third_charges(report, rates, lambda e: e.speed):
+    supplements = {}
+    for e, unit, charge, reason in third_charges(report, rates, lambda e: e.speed, supplements=supplements):
         row = get(e, unit)
         row.observe(e)
         if e.failed or not e.total:
             continue
         row.notes.add(reason or "无快照覆盖")
         if charge is not None:
+            row.charges.add(e, charge, supplements.get(id(e), D(0)))
             row.account(charge, e.total, 1, conversion(e.provider, unit, cfg))
     return sorted(groups.values(), key=lambda r: (r.model != ASTRA[1], r.model, r.provider != OFFICIAL,
                   r.provider == SUPER, r.plan, r.unit, tuple(SPEED_LABELS).index(r.speed)))

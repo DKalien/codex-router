@@ -107,7 +107,7 @@ class SpeedTest(unittest.TestCase):
         self.assertEqual(_billing_counts(events[455:457], PRO), "—")
         self.assertEqual(_response_counts(rows(events)[0].responses), "标准 455、自动 1、未回报 1")
 
-    def test_history_supplements_only_unique_official_requests_and_never_changes_raw_evidence(self):
+    def test_history_supplements_unique_requests_and_never_changes_raw_evidence(self):
         base = 1800000000
 
         def stamp(delta):
@@ -166,7 +166,10 @@ class SpeedTest(unittest.TestCase):
             self.assertEqual(len(report.events), len(data))
             self.assertEqual([e.speed for e in original.events[:5]], ["unknown", "unknown", "fast", "standard", "unknown"])
             self.assertEqual([e.speed for e in report.events[:5]], ["fast", "standard", "fast", "standard", "unknown"])
-            self.assertEqual(report.events[2:], original.events[2:])
+            self.assertEqual(report.events[2:5], original.events[2:5])
+            self.assertEqual(report.events[7:], original.events[7:])
+            for e, old in zip(report.events[5:7], original.events[5:7]):
+                self.assertEqual(e, replace(old, speed="fast", speed_source="session"))
             for e, old in zip(report.events[:2], original.events[:2]):
                 self.assertEqual(e, replace(old, speed=e.speed, speed_source="session"))
             self.assertEqual(report.events[0].response_speed, "standard")

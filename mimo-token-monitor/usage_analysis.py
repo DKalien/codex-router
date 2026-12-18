@@ -348,9 +348,31 @@ def _match_prefix(waiting, extra):
     return 0
 
 
+def _match_extra_unit(candidates, extra):
+    """在已实扣两倍的连续批次中寻找唯一的一倍补扣，不预设将来一定会补扣。"""
+    if extra <= SUPPLEMENT_EPSILON:
+        return []
+    left = 0
+    total = Decimal(0)
+    match = []
+    for right, (_, amount) in enumerate(candidates):
+        total += amount
+        while left <= right and total > extra + SUPPLEMENT_EPSILON:
+            total -= candidates[left][1]
+            left += 1
+        if left <= right and abs(total - extra) <= SUPPLEMENT_EPSILON:
+            if match:
+                return []
+            match = candidates[left:right + 1]
+    return match
+
+
 def _reconcile_wlb(group, intervals, rates, as_of):
     waiting = deque()
+    doubled = []
     for period in intervals:
+        doubled = [(p, amount) for p, amount in doubled
+                   if period.end.at - p.end.at <= SUPPLEMENT_SECONDS]
         while waiting and period.end.at - waiting[0][0].end.at > SUPPLEMENT_SECONDS:
             waiting.popleft()
         amounts = _wlb_bases(period, rates)
@@ -373,6 +395,19 @@ def _reconcile_wlb(group, intervals, rates, as_of):
                 origin.settled_later += due
                 period.collected += due
             group.collected += period.collected
+        if not immediate and not period.collected:
+            # 新消费必须精确符合双倍扣款，或本区间没有新消费。
+            extra = period.debit - 2 * base
+            matched = _match_extra_unit(doubled, extra)
+            if matched:
+                for origin, due in matched:
+                    origin.settled_later += due
+                    period.collected += due
+                group.collected += period.collected
+                consumed = {id(p) for p, _ in matched}
+                doubled = [(p, amount) for p, amount in doubled if id(p) not in consumed]
+            if base and (matched or abs(extra) <= SUPPLEMENT_EPSILON):
+                doubled.append((period, base))
         if immediate:
             # 同一次采样内的请求也可能分属不同补扣批次。
             for amount in amounts:

@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -64,7 +64,7 @@ def _speed(data):
     if response not in (None, "standard", "fast", "auto", "other"):
         response = "unknown"
     if data.get("provider") != OFFICIAL:
-        request = request or "unknown"
+        # 保留字段缺失与明确未知的区别，只有旧日志允许会话补查。
         if response in ("standard", "fast"):
             return response, "response", request, response
         if response not in (None, "auto"):
@@ -235,8 +235,9 @@ def supplement(events, start, cancel, notes):
     for event in events:
         if event.total and not event.failed:
             lookup[event.key].append(event)
-    legacy = {key for key, rows in lookup.items() if len(rows) == 1 and rows[0].provider == OFFICIAL
-              and not rows[0].free_review and rows[0].requested_speed is None}
+    legacy = {key for key, rows in lookup.items() if len(rows) == 1 and not rows[0].free_review
+              and rows[0].requested_speed is None and (rows[0].provider == OFFICIAL or
+              (rows[0].speed == "unknown" and rows[0].response_speed is None))}
     matches, speeds = {}, {}
     records = _session_events(router_directories()[0], start, cancel, notes, bool(legacy))
     for path, model, at, usage, limits, speed in records:
@@ -288,7 +289,7 @@ def supplement(events, start, cancel, notes):
             points.extend(samples(OFFICIAL, {"ok": True, "data": data}, at, "history"))
     notes.append(f"本地会话匹配 {count} 笔，历史额度单列")
     if legacy:
-        inferred = 0
+        inferred = Counter()
         for key, matched in speeds.items():
             if not matched or matched[0] == "unknown":
                 continue
@@ -297,6 +298,8 @@ def supplement(events, start, cancel, notes):
                 continue
             event.speed = matched[0]
             event.speed_source = "session"
-            inferred += 1
-        notes.append(f"会话推断官方请求速度 {inferred} 笔")
+            inferred[event.provider] += 1
+        for provider, n in inferred.items():
+            label = "官方" if provider == OFFICIAL else LABELS[provider]
+            notes.append(f"会话推断{label}请求速度 {n} 笔")
     return points

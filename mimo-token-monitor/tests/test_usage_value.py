@@ -181,6 +181,24 @@ class ValueTest(unittest.TestCase):
         unknown = next(x for x in comparison_rows(report, {}, plan_settings()) if x.speed == "unknown")
         self.assertIsNone(unknown.rank)
 
+    def test_double_debit_then_extra_unit(self):
+        e = replace(item(), speed="fast")
+        points = [point(10, 0), point(20, .008656), point(30, .012984)]
+        report = build([e], points + [replace(x, seconds=DAY) for x in points])
+        cfg = plan_settings()
+        row = next(x for x in comparison_rows(report, {}, cfg) if x.provider == WLB and x.speed == "fast")
+        self.assertEqual(row.charges.ratios(True), (2, 2))
+        self.assertEqual(row.charges.ratios(), (3, 3))
+        self.assertEqual(row.charges.extra, D(".004328"))
+        self.assertEqual(row.charges.count, 1)
+        self.assertAlmostEqual(row.price[0], 300 * cfg["wlb_paid"] / cfg["wlb_quota"])
+        for at in (30, 1000):
+            # 等额候选或超时不能归属
+            rows = [e, replace(e, at=22)] if at == 30 else [e]
+            samples = points[:2] + ([point(25, .017312), point(30, .02164)] if at == 30 else
+                                    [point(at, .012984)])
+            self.assertFalse(any(p.collected for p in build(rows, samples).billing_periods({}, True)))
+
     def test_widget_persists_only_after_success(self):
         app = QApplication.instance() or QApplication([])
         w = QWidget()

@@ -244,7 +244,7 @@ def _official_rows(windows, models, cfg, benchmark):
             yield row
 
 
-def third_charges(report, rates, group_key):
+def third_charges(report, rates, group_key, *, supplements=None):
     """先对账再分组。返回事件、原始单位、可归属净扣减或 None、依据。"""
     seen = set()
     currencies = {p.end.unit for p in report.periods if p.end.provider == SUPER}
@@ -262,6 +262,9 @@ def third_charges(report, rates, group_key):
                  p.attributed_debit > 0 and not p.pending and
                  (p.end.provider != WLB or (p.end.reset and p.end.reset > p.end.at)))
         unit = p.end.unit
+        # 补扣与同组实扣记在同一笔，跨组时按原有分摊比例拆分。
+        if valid and supplements is not None and p.settled_later:
+            supplements[id(rows[0])] = p.settled_later
         if valid and len(rows) == 1:
             yield rows[0], unit, p.attributed_debit, "单笔区间实扣"
             continue
@@ -284,6 +287,8 @@ def third_charges(report, rates, group_key):
                     charge = (cost(e, price)[0] * p.attributed_debit / bounds[0]
                               if i + 1 < len(rows) else remaining)
                     remaining -= charge
+                    if supplements is not None and p.settled_later:
+                        supplements[id(e)] = p.settled_later * charge / p.attributed_debit
                     yield e, unit, charge, "已对账分摊"
                 continue
         for e in rows:

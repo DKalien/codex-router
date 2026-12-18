@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QApplication, QDialog, QWidget
 
 from config import load_config
 from usage_analysis import ASTRA, Period, Report, default_rate, periods, rate_key
+from usage_comparison import comparison_rows
 from usage_dialog import PlanDialog, UsageDialog
 from usage_events import Event, _event
 from usage_history import DAY, OFFICIAL, SUPER, WLB, Sample
@@ -142,6 +143,43 @@ class ValueTest(unittest.TestCase):
         self.assertIsNone(index(Report([sol], [short], []))[PRO, sol.model].capacity)
         rows = index(Report([sol], [replace(pro, events=[sol])], []))
         self.assertAlmostEqual(float(rows[PLUS, sol.model].capacity / rows[PRO, sol.model].capacity), .1)
+
+    def test_comparison_attribution_and_speed(self):
+        e = replace(item(provider=OFFICIAL), speed="fast")
+        pro = Period(point(10, 0, OFFICIAL, PRO), point(20, 20, OFFICIAL, PRO), [e],
+                     changes=[(11, D(15)), (19, D(5))])
+        plus = Period(point(10, 0, OFFICIAL, PLUS), point(20, 10, OFFICIAL, PLUS),
+                      [replace(e, speed="standard")])
+        report = Report([e], [replace(pro, end=replace(pro.end, at=25, source="history"), changes=[]),
+                              replace(pro, end=replace(pro.end, at=26, seconds=18000), changes=[]),
+                              replace(pro, end=replace(pro.end, at=27), changes=[(19, D(2))]), pro, plus], [])
+
+        def compare(use):
+            return {(x.provider, x.speed): x for x in comparison_rows(report, {}, plan_settings({"pro_use": use}))}
+
+        rows = compare(100)
+        std = rows[PRO, "standard"]
+        self.assertAlmostEqual(std.monthly[0], rows[PRO, "fast"].monthly[0] * 2)
+        self.assertAlmostEqual(std.monthly[0], rows[PLUS, "standard"].monthly[0] * 4)
+        self.assertNotIn("试算", rows[PLUS, "standard"].basis)
+        half = compare(50)[PRO, "standard"]
+        self.assertAlmostEqual(half.price[0], std.price[0] * 2)
+        self.assertAlmostEqual(half.balance[0], std.balance[0])
+        self.assertGreater(half.balance[0], 100)
+        report.periods = [pro]
+        self.assertIn("试算", compare(100)[PLUS, "standard"].basis)
+        report.periods = []
+        self.assertIsNone(compare(100)[PRO, "standard"].rank)
+
+    def test_comparison_keeps_zero_charge_siblings_and_unknown_speed(self):
+        e = replace(item(provider=SUPER), speed="standard")
+        report = build([e, replace(e, at=14)], [point(10, 5, SUPER), point(20, 4, SUPER)])
+        rows = {(x.provider, x.speed): x for x in comparison_rows(report, {}, plan_settings())}
+        self.assertAlmostEqual(rows[SUPER, "standard"].price[0], D(100) / D("0.008656"))
+        self.assertEqual(rows[SUPER, "fast"].price[0], 20)
+        report = build([item()], [point(10, 0), point(20, 1)])
+        unknown = next(x for x in comparison_rows(report, {}, plan_settings()) if x.speed == "unknown")
+        self.assertIsNone(unknown.rank)
 
     def test_widget_persists_only_after_success(self):
         app = QApplication.instance() or QApplication([])

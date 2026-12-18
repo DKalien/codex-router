@@ -153,24 +153,26 @@ def _baseline(cfg):
 def _weekly(report):
     """每个套餐和模型取最近一段可靠周窗口，不拼接重置或不同来源。"""
     windows = {}
-    for period in report.periods:
+    for period in sorted(report.periods, key=lambda p: (p.end.source == "history", -p.end.at)):
         end = period.end
-        if (end.provider != OFFICIAL or end.seconds != 7 * DAY or period.debit < MIN_PERCENT
-                or end.plan not in PLANS or not period.capacity()):
+        if end.provider != OFFICIAL or end.seconds != 7 * DAY or end.plan not in PLANS:
+            continue
+        sample = period.attribution()
+        if not sample.capacity(end):
             continue
         usage = defaultdict(int)
-        for e in period.events:
+        for e in sample.events:
             if e.total and not e.failed:
                 usage[e.model] += e.total
         for model, tokens in usage.items():
-            if tokens * 10 < period.tokens * 9:
+            if tokens * 10 < sample.tokens * 9:
                 continue
             key = (end.plan, model)
             if key not in windows:
-                source = f"周窗口估算，已用 {period.debit.normalize():f} 个百分点"
+                source = f"周窗口估算，已归属 {sample.debit.normalize():f} 个百分点"
                 if len(usage) > 1:
                     source += "，含其他模型"
-                windows[key] = (D(tokens) * 100 / period.debit, source, period)
+                windows[key] = (D(tokens) * 100 / sample.debit, source, sample)
     return windows
 
 

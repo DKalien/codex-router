@@ -112,17 +112,19 @@ class SpeedRow:
             self.priced.add(tokens, debit * factor, count)
 
 
-def weighted_api(events):
+def weighted_api(events, target="standard"):
     """按模型逐笔折算标准 API 美元，用套餐速度倍率加权，不叠加代际优惠。"""
     if not events:
         return None
     low = high = D(0)
     for event in events:
         multiplier = _multiplier(event.model, event.speed)
+        target_factor = _multiplier(event.model, target)
         prices = reference_rate(rate_key(event, "USD"))
-        if not prices or not multiplier or event.failed or not event.total:
+        if not prices or not multiplier or not target_factor or event.failed or not event.total:
             return None
         a, b = cost(event, prices)
+        multiplier /= target_factor
         low += a * multiplier
         high += b * multiplier
     return low, high

@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import save_config
+from usage_comparison import comparison_rows
 from usage_events import SPEED_LABELS
 from usage_speed import official_billing, speed_rows, weighted_api
 from usage_value import LABEL, SETTINGS, plan_settings, value_rows
@@ -341,6 +342,7 @@ class ValuePanel(QWidget):
         cfg["usage_plans"] = values
         self.refresh_values()
         self.dialog.speed_panel.refresh_values()
+        self.dialog.comparison_panel.refresh_values()
 
     def refresh_values(self):
         cfg = self.dialog.parent().cfg
@@ -569,6 +571,57 @@ class _Reader(QThread):
         self.ready.emit(report)
 
 
+def _range_text(bounds, suffix=""):
+    if not bounds:
+        return "—"
+    return "～".join(dict.fromkeys(f"{x:,.2f}{suffix}" for x in bounds))
+
+
+class ComparisonPanel(QWidget):
+    def __init__(self, dialog):
+        super().__init__(dialog)
+        self.dialog = dialog
+        layout = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        bar.addWidget(QLabel("每 100 美元标准 API 等值的人民币成本，按各速度组内成本上限从低到高排名"))
+        bar.addStretch()
+        edit = QPushButton("套餐价格与用量…")
+        edit.clicked.connect(dialog.value_panel._edit)
+        bar.addWidget(edit)
+        layout.addLayout(bar)
+        self.table = _table(["速度", "排名", "线路", "成本（元）", "设定利用率", "盈亏平衡利用率",
+                             "满额月等值 USD", "计算依据"])
+        layout.addWidget(self.table)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+
+    def refresh_values(self):
+        self.table.setRowCount(0)
+        self.note.clear()
+        if self.dialog.report is None:
+            return
+        cfg = self.dialog.parent().cfg
+        try:
+            plan = plan_settings(cfg.get("usage_plans"))
+            rows = comparison_rows(self.dialog.report, cfg.get("usage_rates", {}), plan)
+        except ValueError as exc:
+            self.note.setText(str(exc))
+            return
+        data = []
+        for row in rows:
+            balance = _range_text(row.balance, "%")
+            if row.balance and row.balance[0] > 100:
+                balance += "（满额仍贵）"
+            data.append([SPEED_LABELS.get(row.speed, "未知"), row.rank or "—", LABEL[row.provider],
+                         _range_text(row.price), f"{row.use:g}%" if row.use is not None else "—",
+                         balance, _range_text(row.monthly), row.basis])
+        _put(self.table, data)
+        self.note.setText(f"Pro 每月 ${plan['pro']:g}，Plus 每月 ${plan['plus']:g}，汇率 {plan['usd']:g}，"
+                          f"Codex 分摊 {plan['share']:g}%。周归属显示可归属扣减 / 总扣减。"
+                          "速度折算按样本中各模型的请求速度倍率换算。")
+
+
 class UsageDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -628,6 +681,8 @@ class UsageDialog(QDialog):
         self.tabs.addTab(self.value_panel, "模型性价比")
         self.speed_panel = SpeedPanel(self)
         self.tabs.addTab(self.speed_panel, "速度对比")
+        self.comparison_panel = ComparisonPanel(self)
+        self.tabs.addTab(self.comparison_panel, "套餐与 API 性价比")
         self.official_details = QLabel()
         self.official_details.setTextFormat(Qt.TextFormat.PlainText)
         self.official_details.setWordWrap(True)
@@ -669,6 +724,8 @@ class UsageDialog(QDialog):
             "官方按请求速度分组，上游回报标准不代表按标准扣费。倍率用于混合批次分摊和加权 API 等值，不重复计算实扣。"
             f"单价按周额度折算，同组需满 {MIN_PERCENT} 个百分点。第三方优先按上游回报分组，沿用对账净扣减。"
             "≈ 表示折算或分摊。星号表示命中率仅含读取明细已知的输入。",
+            "盈亏平衡以同组 SuperGPT 为基准，按满额成本计算。第三方缺少同速实扣时按默认倍率试算，速度未知的实扣单列，不参与排名。"
+            "区间反映缓存明细缺失带来的不确定性。",
         ][self.tabs.currentIndex()])
 
     def reload(self):
@@ -703,6 +760,7 @@ class UsageDialog(QDialog):
             self.official_details.hide()
             self.value_panel.refresh_values()
             self.speed_panel.refresh_values()
+            self.comparison_panel.refresh_values()
             self.status.setText("分析失败，请检查用量日志和历史库。")
             return
         notes = [f"共 {len(report.events):,} 条 Router 记录", *report.notes]
@@ -715,6 +773,7 @@ class UsageDialog(QDialog):
         self._render()
         self.value_panel.refresh_values()
         self.speed_panel.refresh_values()
+        self.comparison_panel.refresh_values()
         if not self.third.rowCount() and self.tabs.currentWidget() is self.third:
             self.tabs.setCurrentIndex(1 if self.official.rowCount() else 2)
 
@@ -729,6 +788,7 @@ class UsageDialog(QDialog):
             self._render()
             self.value_panel.refresh_values()
             self.speed_panel.refresh_values()
+            self.comparison_panel.refresh_values()
 
     def _render(self):
         if not self.report:

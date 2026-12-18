@@ -94,18 +94,24 @@ Router 的 `usage-events.jsonl` 继续按实际转发的服务商和模型记账
 
 Responses 和压缩请求的计量事件还记录速度枚举。Router 仅读取请求和 JSON / SSE 响应中的
 [`service_tier`（服务档位）](https://developers.openai.com/api/reference/resources/responses/methods/create)，
-不注入、不改写该字段。明确回报的档位优先，SSE 可以分别回报档位与用量。第三方摘要取自真实上游，
+不注入、不改写该字段。SSE 可以分别回报档位与用量。第三方摘要取自真实上游，
 不从 Router 合成的压缩响应推测。自动降级和手动回退各记一次线路尝试，内部重试次数仍记在 `retries`。
 
 | 计量字段 | 含义 |
 | --- | --- |
 | `requestedSpeed` | 请求的 `fast` / `priority` 映射为 `fast`，`standard` / `default` 映射为 `standard`。省略为 `implicit`，显式自动或 null 为 `auto`。其他档位记为 `other` 或 `unknown` |
-| `responseSpeed` | 上游响应的归一化档位，缺项时不写。明确的服务端降档覆盖请求档位 |
-| `speed` | 最终统计分组 `fast`、`standard` 或 `unknown` |
-| `speedSource` | `response` 表示上游回报，`request` 表示仅有请求依据，`implicit` 表示按 Codex 默认标准速度推断，`unknown` 表示不可判定 |
+| `responseSpeed` | 上游响应的归一化档位，缺项时不写。该字段独立保留，不能单独证明官方套餐计费档位 |
+| `speed` | 统计分组 `fast`、`standard` 或 `unknown`。官方按请求档位，第三方优先用明确的上游回报 |
+| `speedSource` | 分组依据。分别为上游回报 `response`、请求档位 `request`、省略档位推断标准 `implicit` 或无法判定 `unknown` |
 
-上游未回报明确档位时，`auto` 请求不强行归入标准。Flex、Scale、Ultrafast 等不合并进快速。
-不从耗时、当前设置或本地会话反推速度，不写入原始档位字符串。旧日志不回填。
+官方 `openai` 请求使用 `priority` 时，即使回报 `default` 仍归入快速。
+[ChatGPT 登录的 Codex 可在服务端启用快速模式](https://github.com/openai/codex/issues/14204#issuecomment-4033184620)。
+自动、其他或无法识别的请求档位归入未知。WLB / SuperGPT 沿用上游回报优先规则，无回报或仅回报 `auto` 时再看请求。
+Flex、Scale、Ultrafast 等不合并进快速。不根据耗时或当前设置猜测，不写入原始档位字符串。
+
+Router 回读和悬浮窗重新分析时均从 `requestedSpeed`、`responseSpeed` 重算分组，历史文件保留原样。
+仅在勾选「补查本地会话」时，悬浮窗还可对缺失请求档位的官方旧记录进行[本机匹配](../mimo-token-monitor/README.md#速度对比)。
+会话推断只存在于分析结果，不修改请求字段和上游回报，不参与第三方速度判定。
 监控器独立读取日志，以额度快照区间对账，详见[统计分析说明](../mimo-token-monitor/README.md#token-与额度分析)。
 
 合并布局默认跳过启动代码同步。托盘「检查并更新代码…」先展示 Router 核心和监控器的变更范围，

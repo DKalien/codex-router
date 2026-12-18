@@ -10,12 +10,28 @@ from usage_history import DAY, LABELS, OFFICIAL, SUPER
 from usage_value import Bucket, LABEL, PLANS, PRO, WEEKS, conversion, third_charges
 
 
-# ChatGPT 订阅的 Fast / Standard 内含用量倍率，仅用于拆分官方混合周窗口。
+# ChatGPT 订阅的 Fast / Standard 内含用量倍率。用于计费推断和混合周窗口分摊。
 # https://learn.chatgpt.com/docs/pricing?codex-pricing-speed=fast
 FAST_USAGE = {
     **dict.fromkeys((*ASTRA, "gpt-6.2-sol"), D(2)),
     **dict.fromkeys(("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"), D("2.5")),
 }
+
+
+def _multiplier(model, speed):
+    if speed == "standard":
+        return D(1)
+    return FAST_USAGE.get(model) if speed == "fast" else None
+
+
+def official_billing(model, speed, plan):
+    """展示相对标准速度的套餐用量倍率，不据此生成扣款。"""
+    if model == "codex-auto-review":
+        return "免费"
+    if plan not in PLANS:
+        return "套餐未定"
+    multiplier = _multiplier(model, speed)
+    return f"{SPEED_LABELS[speed]} {multiplier}×" if multiplier else "无法推断"
 
 
 @dataclass
@@ -26,6 +42,7 @@ class SpeedRow:
     unit: str
     plan: str = ""
     sources: Counter = field(default_factory=Counter)
+    responses: Counter = field(default_factory=Counter)
     changed: int = 0
     failed: int = 0
     missing: int = 0
@@ -55,10 +72,17 @@ class SpeedRow:
     def hit(self):
         return D(self.read) / self.cache_input if self.cache_input else None
 
+    @property
+    def billing_inference(self):
+        if self.provider != OFFICIAL or not self.successful:
+            return "—"
+        return official_billing(self.model, self.speed, self.plan)
+
     def observe(self, e):
         self.sources[e.speed_source] += 1
-        if (e.speed_source == "response" and e.requested_speed in ("fast", "standard")
-                and e.requested_speed != e.speed):
+        self.responses[e.response_speed] += 1
+        if (e.requested_speed in ("fast", "standard") and e.response_speed in ("fast", "standard")
+                and e.requested_speed != e.response_speed):
             self.changed += 1
         if e.failed:
             self.failed += 1
@@ -88,13 +112,29 @@ class SpeedRow:
             self.priced.add(tokens, debit * factor, count)
 
 
+def weighted_api(events):
+    """按模型逐笔折算标准 API 美元，用套餐速度倍率加权，不叠加代际优惠。"""
+    if not events:
+        return None
+    low = high = D(0)
+    for event in events:
+        multiplier = _multiplier(event.model, event.speed)
+        prices = reference_rate(rate_key(event, "USD"))
+        if not prices or not multiplier or event.failed or not event.total:
+            return None
+        a, b = cost(event, prices)
+        low += a * multiplier
+        high += b * multiplier
+    return low, high
+
+
 def _weight(event, cfg):
     """只分配相对权重，不把 API 美元当作周额度。"""
-    if event.speed == "unknown":
+    multiplier = _multiplier(event.model, event.speed)
+    if multiplier is None:
         return None
-    multiplier = FAST_USAGE.get(event.model) if event.speed == "fast" else D(1)
     prices = reference_rate(rate_key(event, "USD"))
-    if not prices or not multiplier:
+    if not prices:
         return None
     low, high = cost(event, prices)
     if low != high or low <= 0:

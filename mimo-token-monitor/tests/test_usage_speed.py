@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6.QtWidgets import QApplication, QDialog, QWidget
 
 from usage_analysis import ASTRA, Report, analyze, periods
-from usage_dialog import UsageDialog
+from usage_dialog import UsageDialog, _billing_counts, _response_counts
 from usage_events import Event, _event
 from usage_history import DAY, OFFICIAL, SUPER, WLB, Sample, save_samples
 from usage_speed import speed_rows
@@ -21,8 +21,9 @@ from usage_value import PLUS, PRO, WEEKS, plan_settings
 
 
 def event(at, speed="fast", provider=OFFICIAL, model=ASTRA[1], read=0):
+    source = "request" if provider == OFFICIAL else "response"
     return Event(at, provider, model, 516, 5, 521, read, 0, speed=speed, requested_speed=speed,
-                 speed_source="response" if speed != "unknown" else "unknown")
+                 speed_source=source if speed != "unknown" else "unknown", response_speed=speed)
 
 
 def snap(at, value, provider=OFFICIAL, plan=PRO):
@@ -57,6 +58,121 @@ class SpeedTest(unittest.TestCase):
         ]:
             e = _event({**raw, **patch_data}, 2)
             self.assertEqual((e.model, e.speed, e.speed_source), (ASTRA[1], speed, source))
+
+    def test_official_uses_request_regardless_of_report_or_old_group(self):
+        raw = dict(provider=OFFICIAL, model=ASTRA[1], status=200, inputTokens=100, outputTokens=2,
+                   totalTokens=102, speed="standard", speedSource="response", responseSpeed="standard")
+        for changes, speed, source, response in [
+            ({}, "unknown", "unknown", "standard"),
+            (dict(requestedSpeed="fast"), "fast", "request", "standard"),
+            (dict(requestedSpeed="standard", responseSpeed="fast"), "standard", "request", "fast"),
+            (dict(requestedSpeed="implicit", responseSpeed="fast"), "standard", "implicit", "fast"),
+            (dict(requestedSpeed="fast", responseSpeed=None), "fast", "request", None),
+            (dict(requestedSpeed="fast", responseSpeed="auto"), "fast", "request", "auto"),
+            (dict(requestedSpeed="fast", responseSpeed="other"), "fast", "request", "other"),
+            (dict(requestedSpeed="other"), "unknown", "unknown", "standard"),
+            (dict(requestedSpeed="auto"), "unknown", "unknown", "standard"),
+            (dict(requestedSpeed={}, responseSpeed=["private"]), "unknown", "unknown", "unknown"),
+        ]:
+            e = _event({**raw, **changes}, 11)
+            self.assertEqual((e.speed, e.speed_source, e.response_speed), (speed, source, response))
+        for provider in (WLB, SUPER):
+            e = _event(dict(raw, provider=provider, requestedSpeed="fast"), 11)
+            row, = rows([e])
+            self.assertEqual((row.speed, row.sources, row.responses, row.changed),
+                             ("standard", {"response": 1}, {"standard": 1}, 1))
+            self.assertEqual(row.billing_inference, "—")
+
+    def test_455_fast_requests_keep_standard_reports_and_single_weekly_debit(self):
+        raw = dict(provider=OFFICIAL, model=ASTRA[1], status=200, inputTokens=516, outputTokens=5,
+                   totalTokens=521, cachedInputTokens=400, requestedSpeed="fast",
+                   responseSpeed="standard", speed="standard", speedSource="response")
+        events = [_event(raw, t) for t in range(11, 466)]
+        fast, = rows(events, [snap(10, 49), snap(470, 55)])
+        self.assertEqual((fast.speed, fast.sources, fast.responses, fast.changed),
+                         ("fast", {"request": 455}, {"standard": 455}, 455))
+        self.assertEqual((fast.successful, fast.tokens, fast.hit), (455, 521 * 455, D(400) / 516))
+        self.assertEqual((fast.billing_inference, fast.quota, fast.priced.tokens), ("快速 2×", 6, 521 * 455))
+        self.assertEqual(fast.priced.paid, 6 * (D("670.57") / (WEEKS * 100)))
+        self.assertEqual(replace(fast, plan=PLUS, model="gpt-6-luna").billing_inference, "快速 2.5×")
+        self.assertEqual(replace(fast, speed="unknown").billing_inference, "无法推断")
+        self.assertEqual(replace(fast, model="no-rate").billing_inference, "无法推断")
+        self.assertEqual(replace(fast, plan="").billing_inference, "套餐未定")
+        self.assertEqual(replace(fast, successful=0).billing_inference, "—")
+        self.assertEqual(replace(fast, model="codex-auto-review").billing_inference, "免费")
+        events += [replace(events[0], failed=True, response_speed=None),
+                   replace(events[0], total=None, response_speed="auto"),
+                   replace(events[0], model="gpt-6-luna", response_speed="other")]
+        self.assertEqual(_billing_counts(events, PRO), "快速 2× 455 笔、快速 2.5× 1 笔")
+        self.assertEqual(_billing_counts(events[455:457], PRO), "—")
+        self.assertEqual(_response_counts(rows(events)[0].responses), "标准 455、自动 1、未回报 1")
+
+    def test_history_supplements_only_unique_official_requests_and_never_changes_raw_evidence(self):
+        base = 1800000000
+
+        def stamp(delta):
+            return datetime.fromtimestamp(base + delta, timezone.utc).isoformat()
+
+        def item(kind, **payload):
+            return {"timestamp": stamp(10), "type": kind, "payload": payload}
+
+        def settings(tier, model=ASTRA[1]):
+            return item("event_msg", type="thread_settings_applied", thread_id="test",
+                        thread_settings={"model": model, "service_tier": tier})
+
+        def record(n, model=ASTRA[1], turn="one", thread="test", read=30):
+            return item("token_usage_record", model=model, thread_id=thread, turn_id=turn,
+                        usage=dict(input_tokens=100, output_tokens=n, total_tokens=100 + n, cached_input_tokens=read))
+
+        def raw(n, provider=OFFICIAL, **changes):
+            data = dict(at=stamp(11), provider=provider, model=ASTRA[1], status=200, inputTokens=100,
+                        outputTokens=n, totalTokens=100 + n, cachedInputTokens=30)
+            return {**data, **changes}
+
+        def write(path, data):
+            path.write_text("".join(json.dumps(x) + "\n" for x in data), encoding="utf8")
+            os.utime(path, (base + 60, base + 60))
+
+        context = item("turn_context", model=ASTRA[1], turn_id="one")
+        data = [raw(1, responseSpeed="standard", speed="standard", speedSource="response"), raw(2),
+                raw(3, requestedSpeed="fast"), raw(4, requestedSpeed="implicit"), raw(5, requestedSpeed="auto"),
+                raw(6, WLB), raw(7, SUPER), raw(8, model="codex-auto-review"),
+                raw(9), raw(10), raw(11, at=stamp(21)), raw(12), raw(13), raw(14), raw(15),
+                raw(16), raw(16), raw(17), raw(18), raw(19), raw(20), raw(21, status=502)]
+        history = [settings("priority"), context, record(1), settings("default"), record(2), record(3),
+                   settings("fast"), record(4), record(5), record(6), record(7),
+                   settings("fast", "codex-auto-review"), record(8, "codex-auto-review"),
+                   settings("priority"), record(9), record(9), record(10, read=35), record(11),
+                   record(12, thread="different"), record(13, turn="different"), settings("auto"), record(14),
+                   settings("fast", ASTRA[0]), record(15), settings("priority"), record(16),
+                   item("turn_context", model=ASTRA[1], turn_id="two"), record(17, turn="two"),
+                   dict(settings("priority"), timestamp=stamp(12)), record(18, turn="two"),
+                   settings("priority"), record(21, turn="two")]
+        with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CODEX_HOME=tmp,
+                MODEL_ROUTER_STATE_DIR=tmp, MIMO_TOKEN_MONITOR_DATA_DIR=tmp),
+              patch("usage_analysis.time.time", return_value=base + 60)):
+            log = Path(tmp) / "usage-events.jsonl"
+            folder = Path(tmp) / "archived_sessions"
+            folder.mkdir()
+            write(log, data)
+            write(folder / "rollout-a.jsonl", history)
+            write(folder / "rollout-b.jsonl", [context, record(19), settings("fast"), record(20)])
+            write(folder / "rollout-c.jsonl", [context, settings("default"), record(20)])
+            before = log.read_bytes()
+            with patch("usage_events._session_events", side_effect=AssertionError("未勾选时不得补查")):
+                original = analyze(7)
+            report = analyze(7, True)
+            self.assertIn("会话推断官方请求速度 2 笔", report.notes)
+            self.assertEqual(len(report.events), len(data))
+            self.assertEqual([e.speed for e in original.events[:5]], ["unknown", "unknown", "fast", "standard", "unknown"])
+            self.assertEqual([e.speed for e in report.events[:5]], ["fast", "standard", "fast", "standard", "unknown"])
+            self.assertEqual(report.events[2:], original.events[2:])
+            for e, old in zip(report.events[:2], original.events[:2]):
+                self.assertEqual(e, replace(old, speed=e.speed, speed_source="session"))
+            self.assertEqual(report.events[0].response_speed, "standard")
+            self.assertFalse(report.periods)
+            self.assertEqual(log.read_bytes(), before)
+            self.assertEqual(analyze(7).events, original.events)
 
     def test_input_weighted_hit_ratio_missing_zero_failed_and_legacy(self):
         small = event(11, read=516)
@@ -239,9 +355,10 @@ class SpeedTest(unittest.TestCase):
             save_samples([replace(snap(base + t, v), reset=base + DAY) for t, v in [(10, 0), (20, 7), (30, 15)]])
             before = log.read_bytes()
             report = analyze(7)
-            standard, fast = speed_rows(report, {}, plan_settings())
-            self.assertEqual((standard.quota, fast.quota), (7, 8))
-            self.assertEqual(standard.changed, 1)
+            fast, = speed_rows(report, {}, plan_settings())
+            self.assertEqual((fast.speed, fast.quota, fast.sources), ("fast", 15, {"request": 2}))
+            self.assertEqual(fast.responses, {"standard": 1, "fast": 1})
+            self.assertEqual(fast.changed, 1)
             self.assertEqual(len(report.billing_periods({}, True)), 1)
             self.assertEqual(log.read_bytes(), before)
 
@@ -258,15 +375,23 @@ class SpeedTest(unittest.TestCase):
         panel = dialog.speed_panel
         dialog.tabs.setCurrentWidget(panel)
         pts = [snap(10, 0), snap(20, 30), snap(10, 10, SUPER), snap(20, 9.99, SUPER)]
-        events = [event(11), replace(event(15, "standard"), requested_speed="fast"), event(15, "fast", SUPER),
+        events = [replace(event(11), response_speed="standard"), replace(event(15, "standard"), response_speed="fast"),
+                  event(15, "fast", SUPER),
                   event(11, "unknown", WLB, ASTRA[0])]
         report = build(events, pts)
         dialog._loaded(report)
         self.assertEqual(dialog.official.item(0, dialog.official.columnCount() - 1).text(), "1 / 1 / 0")
+        self.assertEqual(dialog.official.item(0, dialog.official.columnCount() - 2).text(), "标准 1、快速 1")
+        self.assertEqual(dialog.official.item(0, dialog.official.columnCount() - 3).text(), "快速 2× 1 笔、标准 1× 1 笔")
+        self.assertIn("有效 4 / 4 笔", panel.summary.text())
         self.assertEqual(dialog.third.item(0, dialog.third.columnCount() - 1).text(), "0 / 1 / 0")
         self.assertEqual(dialog.detail.item(0, dialog.detail.columnCount() - 1).text(), "1 / 1 / 0")
         self.assertEqual(panel.table.rowCount(), 4)
         self.assertEqual(panel.table.item(0, 2).text(), "标准")
+        self.assertEqual(panel.table.horizontalHeaderItem(7).text(), "上游回报（笔）")
+        self.assertEqual(panel.table.horizontalHeaderItem(8).text(), "计费推断")
+        self.assertEqual(panel.table.item(0, 7).text(), "快速 1")
+        self.assertEqual(panel.table.item(0, 8).text(), "标准 1×")
         self.assertIn("与请求档位不同", panel.description.text())
         self.assertEqual(panel.table.item(0, 5).text(), "≈周 10 个百分点")
         self.assertTrue(panel.table.item(0, 6).text().startswith("≈"))
@@ -276,6 +401,10 @@ class SpeedTest(unittest.TestCase):
         panel.speed.setCurrentIndex(panel.speed.findData("fast"))
         self.assertEqual(panel.table.rowCount(), 1)
         self.assertEqual(panel.table.item(0, 5).text(), "≈周 20 个百分点")
+        self.assertEqual(panel.table.item(0, 7).text(), "标准 1")
+        self.assertEqual(panel.table.item(0, 8).text(), "快速 2×")
+        self.assertIn("无法核实逐笔扣费", panel.description.text())
+        self.assertIn("官方按请求速度分组", dialog.hint.text())
         self.assertIn("分摊", panel.description.text())
         before = panel.visible[0].priced.paid
         with (patch("usage_dialog.PlanDialog.exec", return_value=QDialog.DialogCode.Accepted),
@@ -287,6 +416,11 @@ class SpeedTest(unittest.TestCase):
         self.assertIs(dialog.tabs.currentWidget(), panel)
         self.assertEqual(panel.table.rowCount(), 1)
         self.assertEqual(panel.table.item(0, 2).text(), "快速")
+        dialog._loaded(build([replace(events[0], failed=True, response_speed=None)], pts[:2]))
+        self.assertIn("有效 0 / 1 笔", panel.summary.text())
+        self.assertEqual(panel.table.item(0, 7).text(), "未回报 1")
+        self.assertEqual(panel.table.item(0, 8).text(), "—")
+        self.assertIn("无有效用量", panel.description.text())
         dialog._loaded(None)
         self.assertEqual(panel.table.rowCount(), 0)
         self.assertFalse(panel.visible)

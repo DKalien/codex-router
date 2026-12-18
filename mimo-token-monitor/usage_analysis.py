@@ -14,6 +14,8 @@ from usage_history import DAY, OFFICIAL, SUPER, WLB, Sample, load_samples
 
 MILLION = Decimal(1_000_000)
 MIN_PERCENT = 5
+FIVE_HOURS = 5 * 3600
+MATCH_SECONDS = 5 * 60
 ASTRA = ("gpt-6.2-astra", "gpt-6.3-astra")
 # 每百万 Token 的标准 API 价格。顺序为普通输入、读取、写入（30 分钟）、输出。
 API_PRICES = {
@@ -88,6 +90,9 @@ class Period:
     settled_later: Decimal = Decimal(0)
     collected: Decimal = Decimal(0)
     pending: Decimal = Decimal(0)
+    # 仅保存官方窗口内的正向跳变，回放历史时从原始快照重新构建。
+    changes: list[tuple[float, Decimal]] = field(default_factory=list)
+    idle_tokens: int = 0
 
     @property
     def debit(self):
@@ -133,7 +138,34 @@ class Period:
     @property
     def attributed_debit(self):
         """按请求所属区间计算每百万实扣，未到账的补扣不计入。"""
+        if self.end.provider == OFFICIAL:
+            return self.attribution().debit
         return self.debit + self.settled_later - self.collected
+
+    def attribution(self):
+        """按正向跳变切批。相邻跳变之间的请求至多匹配一次。"""
+        result = Attribution()
+        pos = 0
+        for at, debit in self.changes or [(self.end.at, self.debit)]:
+            if debit <= 0:
+                continue
+            start = pos
+            while pos < len(self.events) and self.events[pos].at <= at:
+                pos += 1
+            batch = self.events[start:pos]
+            if self.end.seconds == FIVE_HOURS and batch:
+                batch = [e for e in batch if at - e.at <= MATCH_SECONDS]
+                if not batch:
+                    result.unmatched.append((at, debit, "请求超出匹配时限"))
+                    continue
+            if not batch:
+                result.unmatched.append((at, debit, "无匹配请求"))
+            elif any(e.failed or not e.total for e in batch):
+                result.unmatched.append((at, debit, "异常或缺用量"))
+            else:
+                result.events.extend(batch)
+                result.debit += debit
+        return result
 
     def compare(self, rates, tolerance):
         if self.start.at == self.end.at:
@@ -181,11 +213,55 @@ class Period:
         return round(100 * per_percent), round((100 - self.end.value) * per_percent)
 
 
+@dataclass
+class Attribution:
+    events: list[Event] = field(default_factory=list)
+    debit: Decimal = Decimal(0)
+    unmatched: list[tuple[float, Decimal, str]] = field(default_factory=list)
+
+    @property
+    def tokens(self):
+        return sum(e.total for e in self.events)
+
+    def capacity(self, end):
+        if self.debit >= MIN_PERCENT and end.reset and end.reset > end.at:
+            return round(self.tokens * 100 / self.debit)
+        return None
+
+
+def _active_baseline(group):
+    """五小时零用量时重置时间会随轮询滚动。保留首次扣减前的真实基线。"""
+    first = group[0]
+    if first.provider != OFFICIAL or first.seconds != FIVE_HOURS or first.value:
+        return first
+    last = group[-1]
+    for i, sample in enumerate(group):
+        if not sample.value:
+            continue
+        if not sample.reset or sample.reset <= sample.at:
+            return first
+        # 取预计起点前最后一笔零值，避免因上下游时钟略有偏差漏掉首笔。
+        begin = sample.reset - FIVE_HOURS
+        idx = max(0, bisect_right(group, begin, hi=i, key=lambda s: s.at) - 1)
+        baseline = group[idx]
+        if last.at - baseline.at > FIVE_HOURS:
+            # 稀疏采样不能把空闲时间拼到下一个窗口。仅移动零值边界，不改原快照。
+            return replace(baseline, at=last.at - FIVE_HOURS)
+        return baseline
+    return last if first.reset and last.reset and last.reset - first.reset > 90 else first
+
+
 def _boundary(a, b):
     if (a.series, a.plan, a.unit, a.cap, a.source) != (b.series, b.plan, b.unit, b.cap, b.source):
         return "来源或套餐变更"
     if b.provider == SUPER:
         return "余额增加" if b.value > a.value else ""
+    # 连续零值的预计重置时间可能一直前移，采样间隔超过 90 秒时也保留最近的零基线。
+    if (a.provider == OFFICIAL and a.seconds == FIVE_HOURS and not a.value
+            and a.reset and b.reset and a.reset > a.at and b.reset > b.at
+            and abs(a.reset - a.at - FIVE_HOURS) <= 90
+            and a.at - 90 <= b.reset - FIVE_HOURS <= b.at + 90 and b.at - a.at < FIVE_HOURS):
+        return ""
     if ((a.reset is None) != (b.reset is None)
             or (a.reset and (a.reset <= b.at or abs(a.reset - b.reset) > 90))
             or b.value < a.value or b.at - a.at >= a.seconds):
@@ -207,18 +283,29 @@ def periods(events, points, *, individual=False):
         rows = by_provider[provider]
         times = [e.at for e in rows]
         group.sort(key=lambda s: s.at)
+        begin = 0
         first = previous = group[0]
         reason = ""
-        for point in [*group[1:], None]:
+        for idx, point in enumerate([*group[1:], None], 1):
             changed = _boundary(previous, point) if point else ""
             separate = individual and first is not previous
             if point is None or changed or separate:
-                selected = rows[bisect_right(times, first.at):bisect_right(times, previous.at)]
-                period = Period(first, previous, selected, reason)
+                samples = group[begin:idx]
+                baseline = first if individual else _active_baseline(samples)
+                left = bisect_right(times, baseline.at)
+                selected = rows[left:bisect_right(times, previous.at)]
+                period = Period(baseline, previous, selected, reason)
+                if provider == OFFICIAL:
+                    period.idle_tokens = sum(e.total or 0 for e in rows[bisect_right(times, first.at):left])
+                    period.changes = [(b.at, Decimal(str(b.value)) - Decimal(str(a.value)))
+                                      for a, b in zip(samples, samples[1:]) if b.value > a.value]
                 # 隐藏历史重复快照及逐次视图的空闲区间，保留最新基线。
                 if (point is None or period.debit or selected
-                        or (not individual and first.source != "history")):
+                        or (not individual and first.source != "history"
+                            and not (provider == OFFICIAL and first.seconds == FIVE_HOURS
+                                     and not previous.value and baseline.at == previous.at))):
                     result.append(period)
+                begin = idx if changed else idx - 1
                 first, reason = (point if changed else previous), changed
             previous = point
     return sorted(result, key=lambda p: p.end.at, reverse=True)

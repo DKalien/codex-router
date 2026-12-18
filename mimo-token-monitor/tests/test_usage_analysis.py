@@ -16,7 +16,8 @@ from PyQt6.QtWidgets import QApplication, QWidget
 import api_client
 from usage_analysis import (Period, Report, analyze, cost, default_rate, parse_rate, periods, rate_key,
                             reference_rate)
-from usage_dialog import RateDialog, UsageDialog
+from usage_dialog import RateDialog, UsageDialog, _official_row
+from usage_speed import weighted_api
 from usage_events import Event, read_events, supplement
 from usage_history import DAY, OFFICIAL, SUPER, WLB, Sample, load_samples, record_result, samples, save_samples
 
@@ -271,6 +272,78 @@ class AnalysisTest(unittest.TestCase):
         }}, "local_codex_auth")
         self.assertEqual(samples(OFFICIAL, {"ok": True, "data": data}, 1800000000, "test"),
                          [replace(first, value=21, at=1800000000, reset=1800000100)])
+
+    def test_five_hour_idle_reset_slides_then_locks_and_history_replays(self):
+        for source in ("local_codex_auth", "history"):
+            points = [replace(point(t, value, OFFICIAL), seconds=18000, reset=reset, source=source)
+                      for t, value, reset in [(10, 0, 18010), (1000, 0, 19000), (1200, 0, 19200),
+                                             (1300, 9, 19298), (1400, 11, 19298)]]
+            events = [row(t, OFFICIAL) for t in (500, 1200, 1296, 1390)]
+            window, = periods(events, points)
+            self.assertEqual((window.start.at, window.end.at, window.debit), (1200, 1400, 11))
+            self.assertEqual(window.events, events[2:])
+            self.assertEqual(window.idle_tokens, 2020000)
+            self.assertEqual(window.attribution().debit, 11)
+            self.assertEqual(periods(events, points), [window])
+            self.assertEqual(len(events), 4)
+            self.assertEqual(points[0].at, 10)
+
+    def test_fixed_zero_baseline_and_reset_do_not_share_requests(self):
+        points = [replace(point(t, v, OFFICIAL), seconds=18000, reset=reset)
+                  for t, v, reset in [(100, 0, 18100), (500, 0, 18100), (560, 6, 18100),
+                                      (18101, 0, 36101), (18161, 8, 36101)]]
+        newer, older = periods([row(510, OFFICIAL)], points)
+        self.assertEqual(older.start.at, 100)
+        self.assertEqual(older.attributed_debit, 6)
+        self.assertEqual(newer.attributed_debit, 0)
+        self.assertEqual(newer.attribution().unmatched, [(18161, 8, "无匹配请求")])
+        self.assertIsNone(newer.attribution().capacity(newer.end))
+
+    def test_official_unmatched_debit_and_tokens_excluded_together(self):
+        points = [replace(point(t, v, OFFICIAL), seconds=18000, reset=18010)
+                  for t, v in [(10, 0), (30, 0), (40, 6), (60, 7), (600, 12), (700, 12)]]
+        events = [replace(row(t, OFFICIAL), speed="standard") for t in (20, 40, 110, 650)]
+        window, = periods(events, points)
+        a = window.attribution()
+        self.assertEqual(a.events, events[:2])
+        self.assertEqual(a.debit, 6)
+        self.assertEqual(a.debit + sum(v for _, v, _ in a.unmatched), window.debit)
+        self.assertEqual(a.capacity(window.end), 33666667)
+        self.assertEqual(window.capacity()[0], 33666667)
+        result, detail = _official_row(window, "test", "astra")
+        self.assertEqual(result[6:9], ["12", "6", "6"])
+        self.assertIn("未归属扣减 6 个百分点", detail)
+        self.assertEqual(result[12:15], ["4,040,000", "2,020,000", "2,020,000"])
+        self.assertEqual(result[5], "≈ 154.67")
+        self.assertIn("无匹配请求", result[18])
+        self.assertIn("请求超出匹配时限", result[18])
+        self.assertEqual(len(window.events), 4)
+
+    def test_failed_batch_threshold_missing_rate_and_weighted_cost(self):
+        events = [replace(row(11, OFFICIAL), failed=True), row(12, OFFICIAL), row(23, OFFICIAL)]
+        window, = periods(events, [point(t, v, OFFICIAL) for t, v in [(10, 0), (20, 10), (30, 14)]])
+        a = window.attribution()
+        self.assertEqual(a.events, events[-1:])
+        self.assertEqual(a.debit, 4)
+        self.assertIsNone(a.capacity(window.end))
+        self.assertEqual(a.unmatched, [(20, 10, "异常或缺用量")])
+        self.assertIsNone(weighted_api(a.events))
+        standard = replace(events[-1], speed="standard")
+        fast = replace(standard, speed="fast")
+        self.assertEqual(weighted_api([standard, fast]), (Decimal("13.92"),) * 2)
+        self.assertIsNone(weighted_api([standard, replace(fast, model="unpriced")]))
+        low, high = weighted_api([replace(fast, read=None)])
+        self.assertLess(low, high)
+
+    def test_sparse_five_hour_window_is_bounded_without_mutating_points(self):
+        points = [replace(point(t, v, OFFICIAL), seconds=18000, reset=reset)
+                  for t, v, reset in [(10, 0, 18010), (600, 5, 18550), (18540, 8, 18550)]]
+        window, = periods([row(50, OFFICIAL), row(548, OFFICIAL)], points)
+        self.assertEqual(window.end.at - window.start.at, 18000)
+        self.assertEqual(points[0].at, 10)
+        self.assertEqual([e.at for e in window.events], [548])
+        self.assertEqual(window.debit, 8)
+        self.assertIsNone(window.attribution().capacity(replace(window.end, reset=None)))
 
     def test_log_history_unique_matching_and_dedup(self):
         path = self.root / "usage-events.jsonl"

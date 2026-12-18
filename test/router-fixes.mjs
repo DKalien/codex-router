@@ -1415,7 +1415,7 @@ function cancelNativeTurnAfterMarker(port, body, marker) {
   });
 }
 
-test("速度计量：三条线路各自记录实际档位、请求推断和压缩摘要，透传不写入私有值", async () => {
+test("速度计量按官方请求和第三方回报分组，保留独立档位，透传不写入私有值", async () => {
   const inputs = [];
   let reply;
   const upstream = http.createServer(async (req, res) => {
@@ -1438,14 +1438,15 @@ test("速度计量：三条线路各自记录实际档位、请求推断和压�
     const state = path.join(router.stateDir, "gpt-route.json");
     for (const route of ["official", "wlb", "supergpt"]) {
       writeFileSync(state, JSON.stringify({ version: 1, route }));
+      const official = route === "official";
       for (const [kind, request, actual, expected, source] of [
-        ["json", "priority", "default", "standard", "response"],
-        ["sse", "default", "fast", "fast", "response"],
+        ["json", "priority", "default", official ? "fast" : "standard", official ? "request" : "response"],
+        ["sse", "default", "fast", official ? "standard" : "fast", official ? "request" : "response"],
         ["json", undefined, undefined, "standard", "implicit"],
         ["json", "auto", undefined, "unknown", "unknown"],
         ["sse", "private-probe", "secret-return-value", "unknown", "unknown"],
         ["compact", "fast", undefined, "fast", "request"],
-        ["v2", "priority", "default", "standard", "response"],
+        ["v2", "priority", "default", official ? "fast" : "standard", official ? "request" : "response"],
       ]) {
         const payload = {
           service_tier: actual, usage: { input_tokens: 15, output_tokens: 3, input_tokens_details: { cached_tokens: 9 } },
@@ -1470,6 +1471,7 @@ test("速度计量：三条线路各自记录实际档位、请求推断和压�
           [route === "official" ? "openai" : route + "-relay", expected, source, 18, 9], route + "/" + kind);
         if (request === "priority") assert.equal(event.requestedSpeed, "fast");
         if (actual === "default") assert.equal(event.responseSpeed, "standard");
+        if (actual === "fast") assert.equal(event.responseSpeed, "fast");
         assert.doesNotMatch(JSON.stringify(event), /private-probe|secret-return-value|summary/);
       }
     }
@@ -1511,8 +1513,9 @@ test("native 在 response.completed 后断开仍按上游状态和用量成功�
     assert.equal(event.inputTokens, 40);
     assert.equal(event.outputTokens, 4);
     assert.equal(event.cacheStage, "load");
-    assert.equal(event.speed, "fast");
-    assert.equal(event.speedSource, "response");
+    assert.equal(event.responseSpeed, "fast");
+    assert.equal(event.speed, "standard");
+    assert.equal(event.speedSource, "implicit");
     assert.ok(!JSON.stringify(event).includes("unit-test-context"));
   } finally {
     await router.close();

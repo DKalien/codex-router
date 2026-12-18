@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -85,9 +85,12 @@ test("速度白名单同时约束落盘与回读，缺失、自动、其他档�
     ["auto", "auto", "unknown", "unknown"],
     ["standard", undefined, "standard", "request"],
     ["fast", "auto", "fast", "request"],
-    ["fast", "standard", "standard", "response"],
-    ["standard", "fast", "fast", "response"],
-    ["fast", "other", "unknown", "unknown"],
+    ["fast", "standard", "fast", "request"],
+    ["standard", "fast", "standard", "request"],
+    ["fast", "other", "fast", "request"],
+    ["auto", "standard", "unknown", "unknown"],
+    ["implicit", "fast", "standard", "implicit"],
+    [undefined, "fast", "unknown", "unknown"],
     ["never-save-tier", "never-save-tier", "unknown", "unknown"],
   ];
   for (const [requestedSpeed, responseSpeed] of cases) {
@@ -98,6 +101,22 @@ test("速度白名单同时约束落盘与回读，缺失、自动、其他档�
   const raw = readFileSync(usage.USAGE_EVENTS_PATH, "utf8");
   assert.ok(!raw.includes("never-save-tier"));
   assert.deepEqual(raw.trim().split("\n").map(line => JSON.parse(line)).filter(e => e.model === base.model), events);
+});
+
+test("旧事件重新分组只影响官方，保留原回报且不写回日志", () => {
+  const previous = { at: new Date().toISOString(), model: "gpt-old-speed", status: 200,
+    requestedSpeed: "fast", responseSpeed: "standard", speed: "standard", speedSource: "response" };
+  for (const provider of ["openai", "wlb-relay", "supergpt-relay"]) {
+    appendFileSync(usage.USAGE_EVENTS_PATH, JSON.stringify({ ...previous, provider }) + "\n");
+  }
+  const raw = readFileSync(usage.USAGE_EVENTS_PATH);
+  const events = usage.recentUsageEvents({ limit: 3 });
+  assert.deepEqual(events.map(e => [e.provider, e.requestedSpeed, e.responseSpeed, e.speed, e.speedSource]), [
+    ["openai", "fast", "standard", "fast", "request"],
+    ["wlb-relay", "fast", "standard", "standard", "response"],
+    ["supergpt-relay", "fast", "standard", "standard", "response"],
+  ]);
+  assert.deepEqual(readFileSync(usage.USAGE_EVENTS_PATH), raw);
 });
 
 test("首次观测、复用和再次未命中按线路及模型独立判断，不落盘会话键", () => {

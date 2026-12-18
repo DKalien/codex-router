@@ -28,7 +28,8 @@ class Event:
     stage: str | None = None
     speed: str = "unknown"
     speed_source: str = "unknown"
-    requested_speed: str = "unknown"
+    requested_speed: str | None = None
+    response_speed: str | None = None
 
     @property
     def free_review(self):
@@ -55,22 +56,26 @@ def _count(raw):
 
 
 def _speed(data):
-    """只接受 Router 枚举。旧日志和其他档位不按标准处理。"""
+    """重算历史分组。官方套餐的 default 回报不能证明请求按标准执行或扣费。"""
     request = data.get("requestedSpeed")
-    if request not in ("standard", "fast", "implicit", "auto", "other"):
+    if "requestedSpeed" in data and request not in ("standard", "fast", "implicit", "auto", "other"):
         request = "unknown"
     response = data.get("responseSpeed")
-    if response in ("standard", "fast"):
-        return response, "response", request
-    if response not in (None, "auto"):
-        return "unknown", "unknown", request
+    if response not in (None, "standard", "fast", "auto", "other"):
+        response = "unknown"
+    if data.get("provider") != OFFICIAL:
+        request = request or "unknown"
+        if response in ("standard", "fast"):
+            return response, "response", request, response
+        if response not in (None, "auto"):
+            return "unknown", "unknown", request, response
+        if "requestedSpeed" not in data and data.get("speed") in ("standard", "fast"):
+            return data["speed"], "unknown", request, response
     if request in ("standard", "fast"):
-        return request, "request", request
+        return request, "request", request, response
     if request == "implicit":
-        return "standard", "implicit", request
-    if "requestedSpeed" not in data and data.get("speed") in ("standard", "fast"):
-        return data["speed"], "unknown", request
-    return "unknown", "unknown", request
+        return "standard", "implicit", request, response
+    return "unknown", "unknown", request, response
 
 
 def _event(data, at):
@@ -128,7 +133,44 @@ def read_events(start, end, cancel):
     return rows, [f"日志异常 {bad} 行，统计可能不完整"] if bad else []
 
 
-def _session_events(home, start, cancel, notes):
+@dataclass
+class _SessionSpeed:
+    """会话设置可出现在 turn_context 前后。用过的设置不能带到下一轮。"""
+    turn: str | None = None
+    thread: str | None = None
+    model: str | None = None
+    at: float | None = None
+    speed: str = "unknown"
+    used: bool = False
+
+    def context(self, payload):
+        self.turn = payload.get("turn_id")
+        if self.used or self.model != payload.get("model"):
+            self.speed = "unknown"
+
+    def apply(self, payload, at):
+        self.used = False
+        self.speed = "unknown"
+        info = payload.get("thread_settings")
+        if not isinstance(info, dict):
+            return
+        self.thread, self.model, self.at = payload.get("thread_id"), info.get("model"), at
+        tier = info.get("service_tier")
+        if tier in ("priority", "fast"):
+            self.speed = "fast"
+        elif tier in ("default", "standard"):
+            self.speed = "standard"
+
+    def for_usage(self, payload, at):
+        self.used = True
+        if (not self.thread or self.thread != payload.get("thread_id")
+                or not self.turn or self.turn != payload.get("turn_id")
+                or self.model != payload.get("model") or self.at is None or self.at > at):
+            return "unknown"
+        return self.speed
+
+
+def _session_events(home, start, cancel, notes, find_speed):
     skipped = 0
     for folder in (home / "sessions", home / "archived_sessions"):
         for path in folder.rglob("rollout-*.jsonl"):
@@ -139,27 +181,41 @@ def _session_events(home, start, cancel, notes):
                 if path.is_symlink() or not path.is_file() or path.stat().st_mtime < start - 7 * DAY:
                     continue
                 model = None
+                settings = _SessionSpeed()
                 with path.open("rb") as stream:
                     for line in stream:
                         if cancel():
                             raise InterruptedError
-                        if b'"turn_context"' not in line[:160] and b'"token_count"' not in line[:256]:
+                        prefix = line[:256]
+                        if (b'"turn_context"' not in prefix and b'"token_count"' not in prefix
+                                and not (find_speed and (b'"thread_settings_applied"' in prefix
+                                                         or b'"token_usage_record"' in prefix))):
                             continue
                         try:
                             data = json.loads(line)
                         except (ValueError, RecursionError):
+                            settings = _SessionSpeed()
                             continue
                         if not isinstance(data, dict) or not isinstance(data.get("payload"), dict):
                             continue
                         payload = data["payload"]
                         if data.get("type") == "turn_context":
                             model = payload.get("model")
+                            settings.context(payload)
+                        elif (find_speed and data.get("type") == "event_msg"
+                              and payload.get("type") == "thread_settings_applied"):
+                            settings.apply(payload, _timestamp(data.get("timestamp")))
+                        elif find_speed and data.get("type") == "token_usage_record":
+                            usage = payload.get("usage")
+                            at = _timestamp(data.get("timestamp"))
+                            if isinstance(payload.get("model"), str) and isinstance(usage, dict) and at is not None:
+                                yield path, payload["model"], at, usage, None, settings.for_usage(payload, at)
                         elif (data.get("type") == "event_msg" and payload.get("type") == "token_count"
                               and isinstance(model, str) and isinstance(payload.get("info"), dict)):
                             usage = payload["info"].get("last_token_usage")
                             at = _timestamp(data.get("timestamp"))
                             if isinstance(usage, dict) and at is not None:
-                                yield path, model, at, usage, payload.get("rate_limits")
+                                yield path, model, at, usage, payload.get("rate_limits"), None
             except InterruptedError:
                 raise
             except OSError:
@@ -168,14 +224,22 @@ def _session_events(home, start, cancel, notes):
         notes.append(f"{skipped} 个会话文件无法读取")
 
 
+def _conflicts(event, read, write, reasoning):
+    return any(a is not None and b is not None and a != b for a, b in
+               ((event.read, read), (event.write, write), (event.reasoning, reasoning)))
+
+
 def supplement(events, start, cancel, notes):
     """只在内存中补充唯一匹配的明细。重复快照不重复算请求。"""
     lookup = defaultdict(list)
     for event in events:
         if event.total and not event.failed:
             lookup[event.key].append(event)
-    matches = {}
-    for path, model, at, usage, limits in _session_events(router_directories()[0], start, cancel, notes):
+    legacy = {key for key, rows in lookup.items() if len(rows) == 1 and rows[0].provider == OFFICIAL
+              and not rows[0].free_review and rows[0].requested_speed is None}
+    matches, speeds = {}, {}
+    records = _session_events(router_directories()[0], start, cancel, notes, bool(legacy))
+    for path, model, at, usage, limits, speed in records:
         key = (model, *(_count(usage.get(k)) for k in ("input_tokens", "output_tokens", "total_tokens")))
         rows = lookup.get(key, ())
         if len(rows) != 1 or abs(rows[0].at - at) > 60:
@@ -183,6 +247,15 @@ def supplement(events, start, cancel, notes):
         row = rows[0]
         read, write, reasoning = (_count(usage.get(k)) for k in (
             "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens"))
+        # 单独匹配逐笔用量，绝不让速度补查参与原有的缓存和额度对账。
+        if speed is not None:
+            if key in legacy and abs(row.at - at) <= 10:
+                if (key in speeds or (read or 0) + (write or 0) > row.incoming
+                        or (reasoning or 0) > row.outgoing or _conflicts(row, read, write, reasoning)):
+                    speeds[key] = None
+                else:
+                    speeds[key] = (speed, read, write, reasoning)
+            continue
         if (read or 0) + (write or 0) > row.incoming or (reasoning or 0) > row.outgoing:
             continue
         candidate = (path, read, write, reasoning)
@@ -201,8 +274,7 @@ def supplement(events, start, cancel, notes):
             continue
         (_, read, write, reasoning), at, limits = matched
         event = lookup[key][0]
-        if any(a is not None and b is not None and a != b for a, b in
-               ((event.read, read), (event.write, write), (event.reasoning, reasoning))):
+        if _conflicts(event, read, write, reasoning):
             continue
         # 客户端可能将缺失项填 0，历史记录只补非零明细。
         event.read = event.read if event.read is not None else read or None
@@ -215,4 +287,16 @@ def supplement(events, start, cancel, notes):
         if data:
             points.extend(samples(OFFICIAL, {"ok": True, "data": data}, at, "history"))
     notes.append(f"本地会话匹配 {count} 笔，历史额度单列")
+    if legacy:
+        inferred = 0
+        for key, matched in speeds.items():
+            if not matched or matched[0] == "unknown":
+                continue
+            event = lookup[key][0]
+            if _conflicts(event, *matched[1:]):
+                continue
+            event.speed = matched[0]
+            event.speed_source = "session"
+            inferred += 1
+        notes.append(f"会话推断官方请求速度 {inferred} 笔")
     return points

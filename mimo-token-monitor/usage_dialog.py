@@ -13,9 +13,9 @@ from PyQt6.QtWidgets import (
 
 from config import save_config
 from usage_events import SPEED_LABELS
-from usage_speed import speed_rows
+from usage_speed import official_billing, speed_rows, weighted_api
 from usage_value import LABEL, SETTINGS, plan_settings, value_rows
-from usage_analysis import MIN_PERCENT, SUPPLEMENT_SECONDS, analyze, default_rate, parse_rate, reference_rate
+from usage_analysis import MATCH_SECONDS, MIN_PERCENT, SUPPLEMENT_SECONDS, analyze, default_rate, parse_rate, reference_rate
 from usage_history import DAY, LABELS, OFFICIAL, SUPER, WLB
 
 
@@ -46,6 +46,78 @@ def _bounds(pair):
 def _speed_counts(events):
     counts = Counter(e.speed for e in events)
     return " / ".join(f"{counts[k]:,}" for k in SPEED_LABELS) if counts else "—"
+
+
+def _response_counts(counts):
+    labels = (("standard", "标准"), ("fast", "快速"), ("auto", "自动"),
+              ("other", "其他"), ("unknown", "未知"), (None, "未回报"))
+    return "、".join(f"{label} {counts[key]:,}" for key, label in labels if counts[key]) or "—"
+
+
+def _billing_counts(events, plan):
+    counts = Counter(official_billing(e.model, e.speed, plan) for e in events if e.total and not e.failed)
+    return "、".join(f"{name} {count:,} 笔" for name, count in counts.most_common()) or "—"
+
+
+def _usd(bounds, points=100):
+    if not bounds or not points:
+        return "—"
+    values = [amount * 100 / points for amount in bounds]
+    if values[0] != values[1]:
+        return "≈ " + _bounds(values)
+    return "≈ " + (f"{values[0]:,.2f}" if values[0] >= D("0.01") else _num(values[0]))
+
+
+def _official_row(p, interval, models):
+    last = p.end
+    source = {"session_cookie": "Cookie", "local_codex_auth": "本机登录",
+              "history": "历史匹配"}.get(last.source, "未知")
+    estimate = p.capacity()
+    full, remaining = (f"≈ {n:,}" for n in estimate) if estimate else ("—", "—")
+    price = p.expected({}) if estimate and not p.missing else None
+    equiv = _usd(price, p.debit)
+    matched = p.attribution()
+    capacity = matched.capacity(last)
+    weighted = weighted_api(matched.events)
+    usd = _usd(weighted, matched.debit) if capacity else "—"
+    unmatched = p.debit - matched.debit
+    gaps = [f"{_date(at)} 扣 {_num(amount)} 点（{why}）"
+            for at, amount, why in matched.unmatched]
+    flags = [p.reason] if p.reason else []
+    if p.idle_tokens:
+        flags.append(f"排除空闲期 {p.idle_tokens:,} Token")
+    if unmatched:
+        flags.append(f"未归属 {_num(unmatched)} 点")
+    if matched.debit < MIN_PERCENT <= p.debit:
+        flags.append("已归属扣减不足")
+    if matched.events and not weighted:
+        flags.append("缺速度或参考价")
+    if not last.reset or last.reset <= last.at:
+        flags.append("缺有效重置时间")
+    if p.debit < MIN_PERCENT:
+        flags.append("等待更多采样")
+    if p.missing * 10 > len(p.events):
+        flags.append("用量覆盖不足")
+    if p.missing or p.failed:
+        flags.append(f"缺用量 {p.missing}，异常 {p.failed}")
+    if len(p.models) > 1:
+        flags.append("混合模型")
+    matched_tokens = matched.tokens
+    summary = (f"{last.plan or '官方'} · {_window(last)} · {interval}    "
+               f"已归属 {matched_tokens:,} / {p.tokens:,} Token    未归属扣减 {_num(unmatched)} 个百分点")
+    if gaps:
+        summary += "    " + "、".join(gaps[:3])
+        if len(matched.unmatched) > 3:
+            summary += f" 等 {len(matched.unmatched)} 笔，详见右侧明细"
+    detail = summary + "\n" + ("、".join(flags) or "按样本估算")
+    return [source, _window(last), f"{100-last.value:g}%", full,
+            f"≈ {capacity:,}" if capacity else "—", usd,
+            _num(p.debit), _num(matched.debit), _num(unmatched), interval, _date(last.reset),
+            last.plan or "—", f"{p.tokens:,}", f"{matched_tokens:,}",
+            f"{p.tokens - matched_tokens:,}", _usd(weighted), remaining, equiv,
+            "、".join(gaps) or "—", models, "、".join(flags) or "按样本估算",
+            _billing_counts(p.events, last.plan),
+            _response_counts(Counter(e.response_speed for e in p.events)), _speed_counts(p.events)], detail
 
 
 def _settlement(period, individual):
@@ -376,9 +448,10 @@ class SpeedPanel(QWidget):
         prices.clicked.connect(dialog.value_panel._edit)
         bar.addWidget(prices)
         layout.addLayout(bar)
-        self.table = _table(["模型", "线路", "速度", "总 Token", "命中率", "归属扣减", "¥/百万",
-                             "百元可用（万）", "计价覆盖", "成本依据", "输入", "缓存读取", "输出",
-                             "计价 Token", "折合（元）", "有效 / 总笔数", "异常 / 缺用量", "速度依据"])
+        self.table = _table(["模型", "线路", "速度分组", "总 Token", "命中率", "归属扣减", "¥/百万",
+                             "上游回报（笔）", "计费推断", "百元可用（万）", "计价覆盖", "成本依据",
+                             "输入", "缓存读取", "输出", "计价 Token", "折合（元）", "有效 / 总笔数",
+                             "异常 / 缺用量", "分组依据"])
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.itemSelectionChanged.connect(self._describe)
         layout.addWidget(self.table)
@@ -411,19 +484,19 @@ class SpeedPanel(QWidget):
     @staticmethod
     def _sources(row):
         sources = [f"{label} {row.sources[key]} 笔" for key, label in (
-            ("response", "上游回报"), ("request", "仅请求"), ("implicit", "默认推断"), ("unknown", "无明确档位"))
+            ("response", "上游回报"), ("request", "请求档位"), ("implicit", "默认推断"),
+            ("session", "会话推断"), ("unknown", "无明确档位"))
                    if row.sources[key]]
-        if row.changed:
-            sources.append(f"其中 {row.changed} 笔与请求档位不同")
         return "，".join(sources)
 
     def _filter(self):
         model, route, speed = (box.currentData() for box in (self.model, self.route, self.speed))
         self.visible = [r for r in self.rows if (not model or r.model == model)
                         and (not route or r.provider == route) and (not speed or r.speed == speed)]
-        known = sum(r.sources.total() for r in self.visible if r.speed != "unknown")
+        unknown = sum(r.sources.total() for r in self.visible if r.speed == "unknown")
         count = sum(r.sources.total() for r in self.visible)
-        self.summary.setText(self.error or f"可分速度 {known:,} 笔   ·   未知 {count-known:,} 笔")
+        valid = sum(r.successful for r in self.visible)
+        self.summary.setText(self.error or f"有效 {valid:,} / {count:,} 笔   ·   速度未知 {unknown:,} 笔")
         rows = []
         for r in self.visible:
             partial = "*" if r.cache_missing else ""
@@ -442,12 +515,13 @@ class SpeedPanel(QWidget):
                 price = "≈" + price
             buy = f"{r.per_hundred * 100:,.1f}" if r.per_hundred is not None else "—"
             coverage = f"{r.priced.tokens/r.tokens:.1%}" if r.tokens else "—"
-            valid = f"{r.successful:,} / {r.sources.total():,}"
+            valid_count = f"{r.successful:,} / {r.sources.total():,}"
             rows.append([r.model, r.label, SPEED_LABELS[r.speed], f"{r.tokens:,}" if r.successful else "—",
-                         hit, debit, price, buy, coverage, "、".join(sorted(r.notes)) or "—",
+                         hit, debit, price, _response_counts(r.responses), r.billing_inference,
+                         buy, coverage, "、".join(sorted(r.notes)) or "—",
                          f"{r.incoming:,}" if r.successful else "—", read, f"{r.outgoing:,}" if r.successful else "—",
                          f"{r.priced.tokens:,}" if r.priced.tokens else "—",
-                         _num(r.priced.paid) if r.priced.tokens else "—", valid,
+                         _num(r.priced.paid) if r.priced.tokens else "—", valid_count,
                          f"{r.failed} / {r.missing}", self._sources(r)])
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
@@ -459,14 +533,23 @@ class SpeedPanel(QWidget):
     def _describe(self):
         idx = self.table.currentRow()
         if not 0 <= idx < len(self.visible):
-            self.description.setText("当前筛选没有记录。旧日志不含速度，可切换到「未知」查看。")
+            self.description.setText("当前筛选没有记录。缺少分组依据的记录可切换到「未知」查看。")
             return
         row = self.visible[idx]
         notes = "、".join(sorted(row.notes))
+        returned = _response_counts(row.responses)
+        if row.changed:
+            returned += f"，其中 {row.changed:,} 笔与请求档位不同"
+        if row.provider != OFFICIAL:
+            billing = "按第三方对账结果计价"
+        elif not row.successful:
+            billing = "无有效用量，无法推断计费"
+        else:
+            billing = f"套餐计费推断 {row.billing_inference}（按套餐规则估算，无法核实逐笔扣费）"
         self.description.setText(
-            f"{row.label} · {row.model} · {SPEED_LABELS[row.speed]}    {self._sources(row)}\n"
-            f"计价 {row.priced.tokens:,} / {row.tokens:,} Token    {notes or '暂无可归属扣减'}"
-            + ("。历史记录和未识别档位不会计入标准或快速。" if row.speed == "unknown" else ""))
+            f"{row.label} · {row.model} · {SPEED_LABELS[row.speed]}    {self._sources(row)}    上游回报（笔）{returned}\n"
+            f"{billing}    有效 {row.successful:,} / {row.sources.total():,} 笔\n"
+            f"计价 {row.priced.tokens:,} / {row.tokens:,} Token    {notes or '暂无可归属扣减'}")
 
 
 class _Reader(QThread):
@@ -499,7 +582,7 @@ class UsageDialog(QDialog):
             self.range.addItem(name, days)
         self.range.setCurrentIndex(1)
         self.history = QCheckBox("补查本地会话")
-        self.history.setToolTip("只读当前及归档会话的模型、计量和额度事件。历史匹配不写回日志，耗时较长。")
+        self.history.setToolTip("只读本地会话的模型、计量、额度和速度设置，尝试补齐旧官方请求的速度。耗时较长，不写回日志。")
         self.refresh = QPushButton("重新分析")
         self.refresh.clicked.connect(self.reload)
         self.individual = QCheckBox("第三方逐次采样")
@@ -530,8 +613,12 @@ class UsageDialog(QDialog):
         speeds = "标准 / 快速 / 未知（笔）"
         self.third = _table(["线路", "窗口", "采样区间", "实扣", "估算扣减", "实扣差额", "判断",
                              "补扣明细", "单位", "Token", "剩余 / 上限", "每百万归属实扣", "模型", "分段原因", speeds])
-        self.official = _table(["来源", "窗口", "剩余", "满额折算 Token", "剩余折算 Token", "区间耗用百分点",
-                                "采样 Token", "重置时间", "采样区间", "套餐", "模型", "样本说明", "满额参考 USD", speeds])
+        self.official = _table(["来源", "窗口", "剩余", "原始满额 Token", "可归属满额 Token", "加权满额 USD",
+                                "总扣减（点）", "已归属（点）", "未归属（点）", "采样区间", "重置时间", "套餐",
+                                "采样 Token", "已归属 Token", "未归属 Token", "加权样本 USD", "原始剩余 Token",
+                                "原始满额 USD", "未归属扣减明细", "模型", "样本说明",
+                                "计费推断（有效请求）", "上游回报（笔）", "请求 " + speeds])
+        self.official.itemSelectionChanged.connect(self._show_official_details)
         self.detail = _table(["线路", "模型", "有用量 / 总笔数", "输入", "缓存读取", "命中率", "缓存写入",
                               "输出", "其中推理", "总 Token", "异常笔数", speeds])
         self.tabs.addTab(self.third, "第三方对账")
@@ -541,6 +628,10 @@ class UsageDialog(QDialog):
         self.tabs.addTab(self.value_panel, "模型性价比")
         self.speed_panel = SpeedPanel(self)
         self.tabs.addTab(self.speed_panel, "速度对比")
+        self.official_details = QLabel()
+        self.official_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.official_details.setWordWrap(True)
+        layout.addWidget(self.official_details)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
@@ -554,20 +645,30 @@ class UsageDialog(QDialog):
         self.history.toggled.connect(self.reload)
         self._hint()
 
+    def _show_official_details(self):
+        table = self.official
+        active = self.tabs.currentWidget() is table and table.currentRow() >= 0
+        self.official_details.setVisible(active)
+        if active:
+            item = table.item(table.currentRow(), 8)
+            self.official_details.setText(item.toolTip() if item else "")
+
     def _hint(self):
+        self._show_official_details()
         self.hint.setText([
             f"WLB 默认 1.2×，按时间和金额匹配 {SUPPLEMENT_SECONDS // 60} 分钟内的延迟补扣。SuperGPT 美元默认 0.2×。"
             "实扣和估算按扣款时间列示，每百万实扣按请求归属计算。日、周窗口不能相加。"
             "切到悬浮窗总览可定时采集全部线路，至少两次后重新分析。",
-            f"按所列模型组合，用采样 Token ÷ 已耗百分点 × 100 推算满额，至少需 {MIN_PERCENT} 个百分点和 90% 请求有用量。"
-            "结果受其他客户端、百分比取整与漏记影响。历史匹配与实时快照分开显示，剩余量以采样末次为准。"
-            "套餐用量排除免费自动审查。美元列按标准 API 价折算，写入按 30 分钟档计算。",
+            f"原始满额用采样 Token 除以总扣减比例，要求至少 90% 请求有用量。可归属满额只用匹配批次，两者均需至少 {MIN_PERCENT} 个百分点。"
+            f"5 小时窗口仅匹配扣减前 {MATCH_SECONDS // 60} 分钟的请求，周窗口按相邻扣减分批。未归属可能来自延迟、取整或其他客户端。"
+            "加权满额 USD 按已归属请求的模型、输入、缓存、输出及速度倍率折算标准 API 等值，非实际账单。",
             "统计所选日期内的全部模型记录，时间范围可大于对账区间。缓存读取、写入属于输入，推理属于输出。"
-            "星号表示只有部分明细，命中率仅以已知读取明细的输入为分母。横线表示未知。",
+            "星号表示只有部分明细，命中率仅以已知读取明细的输入为分母。官方按请求速度分组，第三方优先用上游回报。",
             "价格按人民币 / 百万总 Token 计算。首次为 Router 首次观察到的零命中，复用为有缓存读取的整笔请求。"
             "星号表示读取明细不全。官方分阶段按 API 价格权重试算，Plus 缺测时按可调比例试算。",
-            "速度按上游回报、请求档位、默认推断依次判断。命中率只计读取明细已知的输入，星号表示明细不全。"
-            f"≈ 表示折算或分摊。官方按周额度分摊月费，同组需满 {MIN_PERCENT} 个百分点。第三方按归属净扣减计价，未拆清的用量只计 Token。",
+            "官方按请求速度分组，上游回报标准不代表按标准扣费。倍率用于混合批次分摊和加权 API 等值，不重复计算实扣。"
+            f"单价按周额度折算，同组需满 {MIN_PERCENT} 个百分点。第三方优先按上游回报分组，沿用对账净扣减。"
+            "≈ 表示折算或分摊。星号表示命中率仅含读取明细已知的输入。",
         ][self.tabs.currentIndex()])
 
     def reload(self):
@@ -599,6 +700,7 @@ class UsageDialog(QDialog):
         for table in (self.third, self.official, self.detail):
             table.setRowCount(0)
         if report is None:
+            self.official_details.hide()
             self.value_panel.refresh_values()
             self.speed_panel.refresh_values()
             self.status.setText("分析失败，请检查用量日志和历史库。")
@@ -632,33 +734,16 @@ class UsageDialog(QDialog):
         if not self.report:
             return
         rates = self.parent().cfg.get("usage_rates", {})
-        third, official = [], []
+        third, official, details = [], [], []
         individual = self.individual.isChecked()
         for p in self.report.billing_periods(rates, individual):
             last = p.end
             interval = _interval(p.start.at, last.at)
             models = "、".join(p.models) or "—"
             if last.provider == OFFICIAL:
-                source = {"session_cookie": "Cookie", "local_codex_auth": "本机登录",
-                          "history": "历史匹配"}.get(last.source, "未知")
-                estimate = p.capacity()
-                full, remaining = (f"≈ {n:,}" for n in estimate) if estimate else ("—", "—")
-                price = p.expected({}) if estimate and not p.missing else None
-                equiv = _bounds([x * 100 / p.debit for x in price]) if price else "—"
-                flags = [p.reason] if p.reason else []
-                if not last.reset or last.reset <= last.at:
-                    flags.append("缺有效重置时间")
-                if p.debit < MIN_PERCENT:
-                    flags.append("等待更多采样")
-                if p.missing * 10 > len(p.events):
-                    flags.append("用量覆盖不足")
-                if p.missing or p.failed:
-                    flags.append(f"缺用量 {p.missing}，异常 {p.failed}")
-                if len(p.models) > 1:
-                    flags.append("混合模型")
-                official.append([source, _window(last), f"{100-last.value:g}%", full, remaining,
-                                 _num(p.debit), f"{p.tokens:,}", _date(last.reset), interval,
-                                 last.plan or "—", models, "、".join(flags) or "按样本估算", equiv, _speed_counts(p.events)])
+                row, detail = _official_row(p, interval, models)
+                official.append(row)
+                details.append(detail)
             else:
                 try:
                     result, bounds = p.compare(rates, self.tolerance.value())
@@ -673,6 +758,11 @@ class UsageDialog(QDialog):
                               unit_cost, models, p.reason, _speed_counts(p.events)])
         _put(self.third, third)
         _put(self.official, official)
+        for idx, detail in enumerate(details):
+            self.official.item(idx, 8).setToolTip(detail)
+        if official and self.official.currentRow() < 0:
+            self.official.selectRow(0)
+        self._show_official_details()
         detail = []
         for (provider, model), rows in self.report.totals():
             known = [e for e in rows if e.total is not None]

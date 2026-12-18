@@ -31,20 +31,20 @@ const seenContexts = new Map();
 const stageNames = new Set(["load", "reuse", "miss"]);
 const speeds = new Set(["fast", "standard", "auto", "other", "unknown"]);
 
-function speedDetails({ requestedSpeed, responseSpeed }) {
+function speedDetails({ provider, requestedSpeed, responseSpeed }) {
   if (requestedSpeed === undefined && responseSpeed === undefined) return {};
   const request = speeds.has(requestedSpeed) || requestedSpeed === "implicit" ? requestedSpeed : "unknown";
   const response = speeds.has(responseSpeed) ? responseSpeed : undefined;
-  // Codex 在默认速度下可省略档位。把这类推断与显式 default 和服务端回报分开。
-  const confirmed = response !== undefined && response !== "auto";
-  const selected = confirmed ? response : request === "implicit" ? "standard" : request;
+  // 官方套餐可能在快速请求上回报 default。按请求分组，保留回报供核对。
+  const useResponse = provider !== "openai" && response !== undefined && response !== "auto";
+  const selected = useResponse ? response : request === "implicit" ? "standard" : request;
   const speed = selected === "fast" || selected === "standard" ? selected : "unknown";
   return {
     requestedSpeed: request,
     ...(response ? { responseSpeed: response } : {}),
     speed,
     speedSource: speed === "unknown" ? "unknown"
-      : confirmed ? "response" : request === "implicit" ? "implicit" : "request",
+      : useResponse ? "response" : request === "implicit" ? "implicit" : "request",
   };
 }
 
@@ -100,7 +100,7 @@ export function recordUsageEvent({
     provider: safeText(provider, "unknown"),
     status: Number.isInteger(status) ? status : 0,
     durationMs: Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0,
-    ...usageDetails({ ...details, cacheStage: cacheStageName }),
+    ...usageDetails({ ...details, provider, cacheStage: cacheStageName }),
     ...(streamAborted === true ? { streamAborted: true } : {}),
     ...(safeRetryCount(retries) !== undefined ? { retries: safeRetryCount(retries) } : {}),
     ...(safeTokenCount(inputTokens) !== undefined

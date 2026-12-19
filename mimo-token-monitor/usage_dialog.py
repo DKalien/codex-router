@@ -16,7 +16,8 @@ from usage_comparison import comparison_rows
 from usage_events import SPEED_LABELS
 from usage_speed import official_billing, speed_rows, weighted_api
 from usage_value import LABEL, SETTINGS, plan_settings, value_rows
-from usage_analysis import MATCH_SECONDS, MIN_PERCENT, SUPPLEMENT_SECONDS, analyze, default_rate, parse_rate, reference_rate
+from usage_analysis import (MATCH_SECONDS, MIN_PERCENT, SUPPLEMENT_SECONDS, WLB_LEGACY, WLB_MULTIPLIER,
+                            analyze, default_rate, parse_rate, reference_rate)
 from usage_history import DAY, LABELS, OFFICIAL, SUPER, WLB
 
 
@@ -193,7 +194,7 @@ class RateDialog(QDialog):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         layout.addWidget(self.table)
         bar = QHBoxLayout()
-        for provider, rate in ((WLB, "1.2"), (SUPER, "0.2"), (SUPER, "0.24")):
+        for provider, rate in ((WLB, WLB_MULTIPLIER), (WLB, WLB_LEGACY), (SUPER, "0.2"), (SUPER, "0.24")):
             btn = QPushButton(f"填入 {LABELS[provider]} {rate}×")
             btn.clicked.connect(lambda _, value=rate, route=provider: self._preset(value, route))
             btn.setEnabled(any(k[0] == provider and default_rate(k) for k in keys))
@@ -206,13 +207,13 @@ class RateDialog(QDialog):
         buttons.rejected.connect(self.reject)
         bar.addWidget(buttons)
         layout.addLayout(bar)
-        layout.addWidget(QLabel("有参考价的模型默认 WLB 额度 1.2×、SuperGPT 美元 0.2×。倍率仅实测了 6.3 Astra，缓存写入按 30 分钟估算。"))
+        layout.addWidget(QLabel(f"有参考价的模型默认 WLB 额度 {WLB_MULTIPLIER}×、SuperGPT 美元 0.2×。倍率仅实测了 6.3 Astra，缓存写入按 30 分钟估算。"))
 
     def _preset(self, rate, provider=SUPER):
         for i, key in enumerate(self.keys):
             if key[0] != provider or not default_rate(key):
                 continue
-            prices = default_rate(key) if provider == WLB else reference_rate(key, rate)
+            prices = reference_rate((provider, key[1], "USD", key[3]), rate)
             for col, value in enumerate(prices, 4):
                 self.table.item(i, col).setText(format(value, "f"))
 
@@ -717,7 +718,7 @@ class UsageDialog(QDialog):
     def _hint(self):
         self._show_official_details()
         self.hint.setText([
-            f"WLB 默认 1.2×，按时间和金额匹配 {SUPPLEMENT_SECONDS // 60} 分钟内的延迟补扣。SuperGPT 美元默认 0.2×。"
+            f"WLB 默认 {WLB_MULTIPLIER}×，按时间和金额匹配 {SUPPLEMENT_SECONDS // 60} 分钟内的延迟补扣。SuperGPT 美元默认 0.2×。"
             "实扣和估算按扣款时间列示，每百万实扣按请求归属计算。日、周窗口不能相加。"
             "切到悬浮窗总览可定时采集全部线路，至少两次后重新分析。",
             f"原始满额用采样 Token 除以总扣减比例，要求至少 90% 请求有用量。可归属满额只用匹配批次，两者均需至少 {MIN_PERCENT} 个百分点。"

@@ -258,6 +258,17 @@ def third_charges(report, rates, group_key, *, supplements=None):
         if not rows:
             continue
         seen.update(id(e) for e in rows)
+        if p.settlements and not p.pending and len(rows) == len(p.events):
+            # 同一采样可同时包含失败请求与已精确结清的成功请求。
+            paid = [e for e in rows if not e.failed and e.total]
+            if (len(paid) == len(p.settlements) and all(id(e) in p.settlements for e in paid)
+                    and abs(sum(sum(v) for v in p.settlements.values()) - p.attributed_debit) <= D("1e-8")):
+                for e in rows:
+                    parts = p.settlements.get(id(e))
+                    if parts and supplements is not None:
+                        supplements[id(e)] = parts[1]
+                    yield e, p.end.unit, sum(parts) if parts else None, "已对账分摊" if parts else "失败或缺用量"
+                continue
         valid = (len(rows) == len(p.events) and not p.failed and all(e.total for e in rows) and
                  p.attributed_debit > 0 and not p.pending and
                  (p.end.provider != WLB or (p.end.reset and p.end.reset > p.end.at)))

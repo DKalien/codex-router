@@ -150,18 +150,57 @@ class AnalysisTest(unittest.TestCase):
     def test_default_multipliers_and_custom_rates(self):
         wlb = wlb_event(15)
         key = rate_key(wlb, "额度")
-        self.assertEqual(default_rate(key), parse_rate(["9.6", ".48", "12", "48"]))
-        self.assertEqual(default_rate((*key[:3], "长")), parse_rate(["19.2", ".96", "24", "72"]))
+        self.assertEqual(default_rate(key), parse_rate(["17.6", ".88", "22", "88"]))
+        self.assertEqual(default_rate((*key[:3], "长")), parse_rate(["35.2", "1.76", "44", "132"]))
         sup = replace(wlb, provider=SUPER, model="gpt-6.2-astra")
         self.assertEqual(default_rate(rate_key(sup, "USD")), parse_rate(["1.6", ".08", "2", "8"]))
         self.assertIsNone(default_rate(rate_key(sup, "CNY")))
         self.assertIsNone(default_rate(rate_key(replace(wlb, model="other"), "额度")))
         self.assertIsNone(default_rate(rate_key(replace(wlb, provider=OFFICIAL), "USD")))
-        p = Period(point(10, 0, WLB), point(20, .0051936, WLB), [wlb])
-        self.assertEqual(p.compare({}, 0), ("误差内相符", (Decimal(".0051936"),) * 2))
+        p = Period(point(10, 0, WLB), point(20, .0095216, WLB), [wlb])
+        self.assertEqual(p.compare({}, 0), ("误差内相符", (Decimal(".0095216"),) * 2))
         self.assertEqual(p.expected({"|".join(key): ["8", ".4", "10", "40"]}), (Decimal(".004328"),) * 2)
         self.assertEqual(replace(p, events=[replace(wlb, provider=OFFICIAL)]).expected({}),
                          (Decimal(".004328"),) * 2)
+
+    def test_new_and_legacy_supplements_share_window_without_repricing(self):
+        events = [wlb_event(15), wlb_event(25, 1401), wlb_event(45)]
+        # 旧 1+0.2、新 1+1.2、直接 1.2。第二次采样同时结清上一笔。
+        points = [(10, 0), (20, .004328), (30, .0166016), (40, .0302912), (50, .0354848)]
+        report = wlb_report(events, points)
+        for _ in range(2):
+            summary, = report.billing_periods({})
+            self.assertEqual(summary.debit, Decimal(".0354848"))
+            self.assertEqual(summary.expected({}), (summary.debit,) * 2)
+            recent, extra, current, old = report.billing_periods({}, True)
+            self.assertEqual(old.attributed_debit, Decimal(".0051936"))
+            self.assertEqual(current.attributed_debit, Decimal(".0250976"))
+            self.assertEqual(extra.collected, Decimal(".0136896"))
+            self.assertEqual(recent.attributed_debit, old.attributed_debit)
+            self.assertEqual(recent.compare({}, 0)[0], "误差内相符")
+        self.assertFalse(any(p.settlements or p.collected for p in report.intervals + report.periods))
+
+    def test_new_supplement_requires_unique_match_and_respects_overrides(self):
+        e = wlb_event(15)
+        for at in (30, 921):
+            points = [(10, 0), (20, .004328), (at, .0095216)]
+            report = wlb_report([e], points)
+            latest = report.billing_periods({}, True)[0]
+            self.assertEqual(bool(latest.collected), at == 30)
+            manual = {"|".join(rate_key(e, "额度")): ["8", ".4", "10", "40"]}
+            self.assertFalse(report.billing_periods(manual, True)[0].collected)
+        report = wlb_report([e, wlb_event(25)], [(10, 0), (20, .004328), (30, .008656), (40, .0138496)])
+        self.assertFalse(report.billing_periods({}, True)[0].collected)
+
+    def test_new_supplement_can_follow_an_unresolved_debit(self):
+        report = wlb_report([wlb_event(15), wlb_event(25, 1401)],
+                            [(10, 0), (20, .004328), (30, .511408), (40, .5302912)])
+        later, mixed, first = report.billing_periods({}, True)
+        self.assertEqual(later.collected, Decimal(".0188832"))
+        self.assertEqual(first.settled_later, Decimal(".0051936"))
+        self.assertEqual(mixed.settled_later, Decimal(".0136896"))
+        self.assertIn("扣减高于估算", mixed.compare({}, 0)[0])
+        self.assertEqual(sum(p.attributed_debit for p in (later, mixed, first)), Decimal(".5302912"))
 
     def test_wlb_recorded_batches_and_independent_day_week(self):
         events = [wlb_event(16*60), wlb_event(28*60, 1401), Event(29*60, WLB, "gpt-6.3-astra",
@@ -216,9 +255,9 @@ class AnalysisTest(unittest.TestCase):
         report = wlb_report([wlb_event(15)], payments)
         for individual in (False, True):
             p, = report.billing_periods({}, individual)
-            self.assertEqual(p.pending, Decimal(".0008656"))
+            self.assertEqual(p.pending, Decimal(".0051936"))
             self.assertEqual(p.compare({}, 0), ("即时扣减，待补扣", (p.debit, p.debit)))
-            self.assertEqual(p.expected({}), (Decimal(".0051936"),) * 2)
+            self.assertEqual(p.expected({}), (Decimal(".0095216"),) * 2)
         report.analyzed_at = 921
         self.assertEqual(report.billing_periods({})[0].compare({}, 0)[0], "扣减少于估算")
         for at, amount in [(921, .0051936), (30, .0051937), (30, .0052)]:
@@ -412,7 +451,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(dialog.third.item(1, 7).text(), "后续补扣 0.0008656")
         self.assertEqual(dialog.third.item(1, 5).text(), "0")
         editor = RateDialog(report.rate_keys(), {}, dialog)
-        self.assertEqual(editor.table.item(0, 4).text(), "9.6")
+        self.assertEqual(editor.table.item(0, 4).text(), "17.6")
         editor._save()
         self.assertEqual(editor.rates, {})
         editor = RateDialog(report.rate_keys(), {}, dialog)

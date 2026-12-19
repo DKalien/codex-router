@@ -296,6 +296,19 @@ class SpeedTest(unittest.TestCase):
         self.assertIn("含待补扣", pending.notes)
         self.assertEqual(pending.tokens, 521)
 
+    def test_new_supplement_split_by_speed_with_failed_retry_and_duplicate_windows(self):
+        events = [event(12, "standard", WLB), event(13, "fast", WLB, read=500),
+                  replace(event(14, "fast", WLB), total=None, failed=True)]
+        pts = [snap(10, 0, WLB), snap(20, .004856, WLB), snap(30, .0106832, WLB)]
+        standard, fast = rows(events, pts + [replace(p, seconds=DAY) for p in pts])
+        for row, base in ((standard, D(".004328")), (fast, D(".000528"))):
+            self.assertEqual(row.charges.count, 1)
+            self.assertEqual(row.charges.extra, base * D("1.2"))
+            self.assertEqual(row.charges.ratios(True), (1, 1))
+            self.assertEqual(row.charges.ratios(), (D("2.2"),) * 2)
+        self.assertEqual(fast.failed, 1)
+        self.assertEqual(standard.quota + fast.quota, D(".0106832"))
+
     def test_mixed_third_party_speeds_reconcile_or_stay_unpriced(self):
         events = [event(12, "fast", SUPER), event(15, "standard", SUPER)]
         pts = [snap(10, 10, SUPER), snap(20, 9.9982688, SUPER)]

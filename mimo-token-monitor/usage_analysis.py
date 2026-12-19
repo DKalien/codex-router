@@ -26,7 +26,8 @@ API_PRICES = {
     "gpt-6.1-terra": ("1", "0.05", "1.25", "5"),
     "gpt-6-luna": ("0.1", "0.01", "0.125", "0.5"),
 }
-WLB_MULTIPLIER = Decimal("1.2")
+WLB_MULTIPLIER = Decimal("2.2")
+WLB_LEGACY = Decimal("1.2")
 DEFAULT_MULTIPLIERS = {(WLB, "额度"): WLB_MULTIPLIER, (SUPER, "USD"): Decimal("0.2")}
 SUPPLEMENT_SECONDS = 15 * 60
 SUPPLEMENT_EPSILON = Decimal("0.00000001")
@@ -93,6 +94,9 @@ class Period:
     # 仅保存官方窗口内的正向跳变，回放历史时从原始快照重新构建。
     changes: list[tuple[float, Decimal]] = field(default_factory=list)
     idle_tokens: int = 0
+    # 只写在对账副本中。逐笔保存匹配的即时扣减和后续补扣，避免跨速度或阶段均摊。
+    settlements: dict[int, tuple[Decimal, Decimal]] = field(default_factory=dict)
+    legacy_pending: Decimal = Decimal(0)
 
     @property
     def debit(self):
@@ -128,12 +132,17 @@ class Period:
                 key = rate_key(event, self.end.unit)
                 raw = rates.get("|".join(key))
                 price = parse_rate(raw) if raw else default_rate(key)
+            if id(event) in self.settlements:
+                amount = sum(self.settlements[id(event)])
+                low += amount
+                high += amount
+                continue
             if not price:
                 return None
             a, b = cost(event, price)
             low += a
             high += b
-        return low, high
+        return low - self.legacy_pending, high - self.legacy_pending
 
     @property
     def attributed_debit(self):
@@ -317,11 +326,13 @@ def _wlb_bases(period, rates):
         return None
     amounts = []
     for event in period.events:
+        if event.failed and event.total is None:
+            continue
         if event.failed or None in (event.total, event.read, event.write):
             return None
         key = rate_key(event, period.end.unit)
         prices = default_rate(key)
-        if not prices or event.model not in ASTRA:
+        if not prices:
             return None
         raw = rates.get("|".join(key))
         if raw:
@@ -330,96 +341,110 @@ def _wlb_bases(period, rates):
                     return None
             except ValueError:
                 return None  # 保留给对账表报告单价错误。
-        amounts.append(cost(event, prices)[0] / WLB_MULTIPLIER)
+        amounts.append((event, cost(event, prices)[0] / WLB_MULTIPLIER))
+    if period.failed and not amounts:
+        return None
     return amounts
 
 
-def _match_prefix(waiting, extra):
-    """只接受从最早一笔开始的一整批，避免宽松的百分比容差吞掉其他扣款。"""
+def _matching_spans(candidates, extra, factor):
+    """正金额滑动求和，枚举所有符合绝对误差的连续批次。"""
     if extra <= SUPPLEMENT_EPSILON:
-        return 0
-    total = Decimal(0)
-    for count, (_, due) in enumerate(waiting, 1):
-        total += due
-        if abs(total - extra) <= SUPPLEMENT_EPSILON:
-            return count
-        if total > extra:
-            break
-    return 0
-
-
-def _match_extra_unit(candidates, extra):
-    """在已实扣两倍的连续批次中寻找唯一的一倍补扣，不预设将来一定会补扣。"""
-    if extra <= SUPPLEMENT_EPSILON:
-        return []
+        return
     left = 0
     total = Decimal(0)
-    match = []
-    for right, (_, amount) in enumerate(candidates):
-        total += amount
+    for right, (_, _, amount) in enumerate(candidates):
+        total += amount * factor
         while left <= right and total > extra + SUPPLEMENT_EPSILON:
-            total -= candidates[left][1]
+            total -= candidates[left][2] * factor
             left += 1
         if left <= right and abs(total - extra) <= SUPPLEMENT_EPSILON:
-            if match:
-                return []
-            match = candidates[left:right + 1]
-    return match
+            yield left, right + 1
+
+
+def _supplement_match(waiting, doubled, debit, base, unconfirmed):
+    # 同一快照可含新请求。仅旧补扣沿用按队首结清的规则。
+    options = []
+    for candidates, factor, immediate in (
+        (waiting, WLB_MULTIPLIER - 1, 1),
+        (waiting, WLB_LEGACY - 1, 1),
+        (doubled, Decimal(1), 2),
+    ):
+        modes = (immediate,)
+        if base and immediate == 1:
+            modes += (WLB_LEGACY, WLB_MULTIPLIER)
+        for mode in modes:
+            extra = debit - base * mode
+            for start, end in _matching_spans(candidates, extra, factor):
+                if factor == WLB_LEGACY - 1:
+                    if start or any(id(p) in unconfirmed for p, _, _ in candidates[:end]):
+                        continue
+                if options:
+                    return None
+                options.append((candidates, start, end, factor, mode))
+    return options[0] if len(options) == 1 else None
 
 
 def _reconcile_wlb(group, intervals, rates, as_of):
-    waiting = deque()
-    doubled = []
+    waiting, doubled = [], []
+    unconfirmed = set()
+    legacy_batches = set()
     for period in intervals:
-        doubled = [(p, amount) for p, amount in doubled
-                   if period.end.at - p.end.at <= SUPPLEMENT_SECONDS]
-        while waiting and period.end.at - waiting[0][0].end.at > SUPPLEMENT_SECONDS:
-            waiting.popleft()
+        for candidates in (waiting, doubled):
+            candidates[:] = [item for item in candidates
+                             if period.end.at - item[0].end.at <= SUPPLEMENT_SECONDS]
         amounts = _wlb_bases(period, rates)
         if amounts is None or not period.debit:
             continue
-        base = sum(amounts, Decimal(0))
-        full = base * WLB_MULTIPLIER
-        if abs(period.debit - full) <= SUPPLEMENT_EPSILON:
-            continue
-        # 同一快照可能同时出现本批请求和上一批的补扣。
-        immediate = abs(period.debit - base) <= SUPPLEMENT_EPSILON
-        if not immediate:
-            count = _match_prefix(waiting, period.debit - base)
-            if count:
-                immediate = True
-            elif base:
-                count = _match_prefix(waiting, period.debit - full)
-            for _ in range(count):
-                origin, due = waiting.popleft()
+        base = sum((amount for _, amount in amounts), Decimal(0))
+        mode = next((m for m in (1, WLB_LEGACY, WLB_MULTIPLIER, 2)
+                     if abs(period.debit - base * m) <= SUPPLEMENT_EPSILON), None)
+        if mode is None:
+            match = _supplement_match(waiting, doubled, period.debit, base, unconfirmed)
+            if not match:
+                # 快照边界可能跨过请求结束，或本批夹有无法拆清的旧扣款。
+                # 仅保留为新规则候选，不预记待扣，不用其推断 0.2 倍补扣。
+                if base and not period.failed and all(e.model in ASTRA for e, _ in amounts):
+                    unconfirmed.add(id(period))
+                    waiting.extend((period, e, amount) for e, amount in amounts if amount)
+                continue
+            candidates, start, end, factor, mode = match
+            if factor == WLB_LEGACY - 1:
+                legacy_batches.add(id(period))
+                legacy_batches.update(id(p) for p, _, _ in candidates[start:end])
+            for origin, event, amount in candidates[start:end]:
+                due = amount * factor
                 origin.settled_later += due
                 period.collected += due
+                if event is not None:
+                    origin.settlements[id(event)] = (amount, due)
+            del candidates[start:end]
             group.collected += period.collected
-        if not immediate and not period.collected:
-            # 新消费必须精确符合双倍扣款，或本区间没有新消费。
-            extra = period.debit - 2 * base
-            matched = _match_extra_unit(doubled, extra)
-            if matched:
-                for origin, due in matched:
-                    origin.settled_later += due
-                    period.collected += due
-                group.collected += period.collected
-                consumed = {id(p) for p, _ in matched}
-                doubled = [(p, amount) for p, amount in doubled if id(p) not in consumed]
-            if base and (matched or abs(extra) <= SUPPLEMENT_EPSILON):
-                doubled.append((period, base))
-        if immediate:
-            # 同一次采样内的请求也可能分属不同补扣批次。
-            for amount in amounts:
-                if amount:
-                    waiting.append((period, amount * (WLB_MULTIPLIER - 1)))
+        if any(e.model not in ASTRA for e, _ in amounts):
+            continue
+        if mode == 1:
+            waiting.extend((period, event, amount) for event, amount in amounts if amount)
+        elif mode == 2 and base:
+            doubled.append((period, None, base))
+        elif mode in (WLB_LEGACY, WLB_MULTIPLIER):
+            for event, amount in amounts:
+                period.settlements[id(event)] = (amount * mode, Decimal(0))
+
     group.settled_later = group.collected
+    for period in intervals:
+        group.settlements.update(period.settlements)
     if as_of is None or not group.end.reset or as_of >= group.end.reset:
         return
-    for origin, due in waiting:
-        if as_of - origin.end.at <= SUPPLEMENT_SECONDS:
+    for origin, event, amount in waiting:
+        if id(origin) not in unconfirmed and as_of - origin.end.at <= SUPPLEMENT_SECONDS:
+            # 同一采样已出现旧版补扣时，余款也按旧版试算；不写入已结清明细。
+            multiplier = WLB_LEGACY if id(origin) in legacy_batches else WLB_MULTIPLIER
+            due = amount * (multiplier - 1)
             origin.pending += due
             group.pending += due
+            discount = amount * (WLB_MULTIPLIER - multiplier)
+            origin.legacy_pending += discount
+            group.legacy_pending += discount
 
 
 @dataclass
@@ -432,8 +457,8 @@ class Report:
 
     def billing_periods(self, rates, individual=False):
         """按当前单价重算，消费和补扣均留在原快照内，不改动原始报表。"""
-        groups = [replace(p) if p.end.provider == WLB else p for p in self.periods]
-        intervals = [replace(p) if p.end.provider == WLB else p for p in self.intervals
+        groups = [replace(p, settlements={}) if p.end.provider == WLB else p for p in self.periods]
+        intervals = [replace(p, settlements={}) if p.end.provider == WLB else p for p in self.intervals
                      if p.end.provider != OFFICIAL]
         windows = defaultdict(deque)
         for p in reversed(intervals):

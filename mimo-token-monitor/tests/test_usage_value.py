@@ -110,7 +110,7 @@ class ValueTest(unittest.TestCase):
         self.assertEqual(row.phases["reuse"].count, 1)
         waiting = index(build([item()], [point(10, 0), point(20, .004328)]))[WLB, ASTRA[1]]
         self.assertIn("含待补扣", waiting.notes)
-        self.assertAlmostEqual(float(waiting.total.paid), .0051936*73.15/522.86)
+        self.assertAlmostEqual(float(waiting.total.paid), .0095216*73.15/522.86)
         self.assertTrue(all(p.pending == 0 for p in r.intervals))
 
     def test_unknown_models_and_currency(self):
@@ -124,7 +124,7 @@ class ValueTest(unittest.TestCase):
         custom = {"|".join(rate_key(e, "USD")): ["1", "0", "0", "2"]}
         self.assertEqual(index(build([e]), custom)[SUPER, e.model].total.paid, D(".000526"))
         self.assertEqual(default_rate((WLB, "gpt-6.2-sol", "额度", "长")),
-                         tuple(map(D, ("4.8", ".24", "6", "18"))))
+                         tuple(map(D, ("8.8", ".44", "11", "33"))))
         self.assertIsNone(index(build([replace(e, failed=True)]))[SUPER, e.model].total.unit_cost)
 
     def test_official_plans_do_not_share_actual_windows(self):
